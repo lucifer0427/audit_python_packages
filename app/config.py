@@ -11,17 +11,29 @@ class Settings(BaseSettings):
 
     # === 路徑設定 ===
     BASE_DIR: Path = Path(__file__).resolve().parent.parent
-    REPORTS_DIR: Path = Path("/tmp/python_auditor_reports")
+    REPORTS_DIR: Path = Path(__file__).resolve().parent.parent / "reports"
 
     # === 外部 API ===
     PYPI_BASE_URL: str = "https://pypi.org/pypi"
     OSV_API_URL: str = "https://api.osv.dev/v1/query"
+    OSV_BATCH_API_URL: str = "https://api.osv.dev/v1/querybatch"
+    OSV_VULN_API_URL: str = "https://api.osv.dev/v1/vulns"
     SNYK_BASE_URL: str = "https://security.snyk.io/package/pip"
 
-    # === 網路設定 ===
+    # === 快取與併發設定 ===
+    OSV_CACHE_TTL: int = 43200  # 12 小時
+    PYPI_CACHE_TTL: int = 86400  # 24 小時
+    PYPI_MAX_CONCURRENCY: int = 15
+
+    # === 網路與安全設定 ===
     REQUEST_TIMEOUT: int = 30
     MAX_RETRIES: int = 3
     ALLOWED_ORIGINS: list[str] = ["*"]
+    CORS_ALLOW_CREDENTIALS: bool = False
+    RATE_LIMIT_MAX_REQUESTS: int = 5
+    RATE_LIMIT_WINDOW_SECONDS: int = 60
+    TRUST_PROXY_HEADERS: bool = False
+    ADMIN_API_KEY: str | None = None
 
     # === LLM 翻譯設定 ===
     TRANSLATION_MODE: Literal["builtin", "openai", "gemini"] = "builtin"

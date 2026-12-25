@@ -10,6 +10,7 @@ from app.services.audit_service import AuditService
 def mock_osv_client():
     client = MagicMock()
     client.query_vulnerabilities = AsyncMock(return_value=[])
+    client.query_vulnerabilities_batch = AsyncMock(return_value={})
     return client
 
 
@@ -52,7 +53,7 @@ async def test_run_audit_flow_success(audit_service, mock_osv_client, mock_pypi_
     ):
         mock_parse.return_value = [PackageInfo(name="test-pkg", version="1.0.0")]
         mock_resolve.return_value = (b"test-pkg==1.0.0", [("test-pkg", "1.0.0")])
-        mock_get_urls.return_value = {"test-pkg": "http://pip.com/dl"}
+        mock_get_urls.return_value = {"test-pkg": "https://files.pythonhosted.org/pkg/test_pkg-1.0.0-py3-none-any.whl"}
         mock_pip_audit.return_value = {}
         mock_gen_report.return_value = (
             MagicMock(name="md"),
@@ -61,11 +62,14 @@ async def test_run_audit_flow_success(audit_service, mock_osv_client, mock_pypi_
             MagicMock(name="res"),
         )
 
-        result = await audit_service.run_audit_flow(b"test-pkg==1.0.0", "requirements.txt")
+        result = await audit_service.run_audit_flow(b"test-pkg==1.0.0", "requirements.txt", force_refresh=True)
 
         assert result["message"] == "稽核完成"
         assert result["total_packages"] == 1
         assert "report_file" in result
+        mock_osv_client.query_vulnerabilities_batch.assert_awaited_once_with({"test-pkg": "1.0.0"}, force_refresh=True)
+        args, _ = mock_gen_report.call_args
+        assert args[0].packages[0].download_filename == "test_pkg-1.0.0-py3-none-any.whl"
 
 
 @pytest.mark.asyncio
@@ -101,10 +105,10 @@ async def test_run_audit_flow_with_vulns(audit_service, mock_osv_client, mock_py
         mock_resolve.return_value = (b"test-pkg==1.0.0", [("test-pkg", "1.0.0")])
         mock_get_urls.return_value = {}
 
-        # Mock OSV vuln
-        mock_osv_client.query_vulnerabilities.return_value = [
-            VulnerabilityInfo(vuln_id="OSV-1", summary="OSV Vuln", severity="High", snyk_url="url")
-        ]
+        # Mock OSV batch vuln
+        mock_osv_client.query_vulnerabilities_batch.return_value = {
+            "test-pkg": [VulnerabilityInfo(vuln_id="OSV-1", summary="OSV Vuln", severity="High", snyk_url="url")]
+        }
         # Mock pip-audit vuln
         mock_pip_audit.return_value = {
             "test-pkg": [VulnerabilityInfo(vuln_id="PIP-1", summary="Pip Vuln", severity=None, snyk_url=None)]
@@ -120,9 +124,6 @@ async def test_run_audit_flow_with_vulns(audit_service, mock_osv_client, mock_py
         result = await audit_service.run_audit_flow(b"test-pkg==1.0.0", "requirements.txt")
 
         assert result["vuln_packages"] == 1
-        # Check if both vulns were merged
-        # This requires checking the generated report or internal state if we could,
-        # but we can check the mock call to report_generator
         args, _ = mock_gen_report.call_args
         report = args[0]
         assert report.vuln_count == 1

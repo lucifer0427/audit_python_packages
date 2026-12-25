@@ -188,10 +188,21 @@ async function loadHistory() {
 if (clearHistoryBtn) {
     clearHistoryBtn.addEventListener('click', async () => {
         if (!confirm('確定要清空所有歷史報告嗎？此動作無法復原。')) return;
-        
+
         try {
-            const response = await fetch('/api/reports', { method: 'DELETE' });
-            if (!response.ok) throw new Error('清空失敗');
+            let response = await fetch('/api/reports', { method: 'DELETE' });
+            if (response.status === 401) {
+                const apiKey = prompt('此端點受保護，請輸入管理員 API Key (X-API-Key)：');
+                if (!apiKey) return;
+                response = await fetch('/api/reports', {
+                    method: 'DELETE',
+                    headers: { 'X-API-Key': apiKey },
+                });
+            }
+            if (!response.ok) {
+                const err = await response.json().catch(() => ({}));
+                throw new Error(err.detail || '清空失敗');
+            }
             loadHistory();
         } catch (err) {
             alert(err.message);

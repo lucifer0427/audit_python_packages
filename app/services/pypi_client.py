@@ -22,10 +22,14 @@ class PyPIClient:
     透過注入的 httpx.AsyncClient 獲取套件詳細資訊。
     """
 
-    def __init__(self, client: httpx.AsyncClient):
+    def __init__(self, client: httpx.AsyncClient, cache: diskcache.Cache | None = None):
         self._client = client
-        # 使用持久化快取，存放在報告目錄下的 .cache/pypi
-        self._cache = diskcache.Cache(settings.REPORTS_DIR / ".cache" / "pypi", disk=diskcache.JSONDisk)
+        # 若外部 (lifespan) 已提供共用快取則沿用，否則自行建立（相容單元測試與獨立呼叫）
+        self._cache = (
+            cache
+            if cache is not None
+            else diskcache.Cache(settings.REPORTS_DIR / ".cache" / "pypi", disk=diskcache.JSONDisk)
+        )
 
     def _version_to_cp_tags(self, python_version: str) -> list[str]:
         """
@@ -53,6 +57,7 @@ class PyPIClient:
         name: str,
         version: str | None = None,
         python_version: str | None = None,
+        force_refresh: bool = False,
     ) -> PyPIPackageData:
         """
         查詢 PyPI 套件詳細資訊
@@ -63,12 +68,14 @@ class PyPIClient:
         Args:
             name: 套件名稱
             version: 指定版本，若為 None 則查詢最新穩定版
-            python_version: 目標 Python 版本，用於精準篩選 Windows AMD64 的安裝檔 (.whl)
+            python_version: 目標 Python 版本，用於精準篩選安裝檔 (.whl)
+            force_refresh: 若為 True 則忽略快取強制重新查詢
         """
         cache_key = (name, version, python_version)
-        cached = await anyio.to_thread.run_sync(lambda: cache_key in self._cache)
-        if cached:
-            return await anyio.to_thread.run_sync(lambda: self._cache[cache_key])
+        if not force_refresh:
+            cached = await anyio.to_thread.run_sync(lambda: cache_key in self._cache)
+            if cached:
+                return await anyio.to_thread.run_sync(lambda: self._cache[cache_key])
 
         # 根據是否指定版本建構 PyPI JSON API URL
         url = f"{settings.PYPI_BASE_URL}/{name}/json"
@@ -105,7 +112,7 @@ class PyPIClient:
         # 2. 原始碼倉庫提取：從 project_urls 中使用優先級算法尋找最可能的 GitHub/GitLab 連結
         source_repo = self._extract_source_repo(info)
 
-        # 3. 下載連結提取：依據指定平台 (Windows AMD64) 與 Python 版本篩選最佳的 wheel (.whl) 檔案
+        # 3. 下載連結提取：依據指定平台與 Python 版本篩選最佳的 wheel (.whl) 檔案
         download_url, download_filename = self._extract_download_url(data, resolved_version, name, python_version)
 
         result = PyPIPackageData(
@@ -117,8 +124,8 @@ class PyPIClient:
             download_filename=download_filename,
         )
 
-        # 將結果儲存至磁碟快取，提升後續重複請求的效能
-        await anyio.to_thread.run_sync(lambda: self._cache.__setitem__(cache_key, result))
+        # 將結果儲存至磁碟快取並設定 TTL，避免資料永久過期
+        await anyio.to_thread.run_sync(lambda: self._cache.set(cache_key, result, expire=settings.PYPI_CACHE_TTL))
         return result
 
     def _is_repo_url(self, url: str) -> bool:
@@ -224,7 +231,7 @@ class PyPIClient:
                         exact_win_amd64.append((url, filename))
                     else:
                         any_win_amd64.append((url, filename))
-                elif "none-any" in py_tags or "none-any" in abi_tags:
+                elif "none" in abi_tags and platform_tag == "any":
                     universal_whl.append((url, filename))
                 else:
                     any_whl.append((url, filename))

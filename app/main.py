@@ -7,12 +7,15 @@ import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
 
+import anyio
+import diskcache
 import httpx
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 
+from app import __version__
 from app.config import settings
 from app.routers import audit
 from app.utils.ratelimit import InMemoryRateLimiter, RateLimitMiddleware
@@ -29,18 +32,25 @@ logger = logging.getLogger(__name__)
 async def lifespan(app: FastAPI):
     """
     應用程式生命週期管理 (Lifespan)
-    負責在伺服器啟動前初始化全域資源 (例如 HTTP 客戶端、快取目錄)，
+    負責在伺服器啟動前初始化全域資源 (例如 HTTP 客戶端、快取實例)，
     並在伺服器關閉後正確釋放資源，避免記憶體洩漏或連線殘留。
     """
     # --- 啟動階段 (Startup) ---
-    # 快取首頁 HTML 內容至全域變數，避免每次使用者訪問根路徑時都重新從磁碟讀取--
+    # 快取首頁 HTML 內容至全域變數，避免每次使用者訪問根路徑時都重新從磁碟讀取
     global _index_html
     template_path = Path(__file__).parent / "templates" / "upload.html"
-    _index_html = template_path.read_text(encoding="utf-8")
+    _index_html = template_path.read_text(encoding="utf-8").replace("{{ app_version }}", __version__)
 
     # 確保報告儲存目錄及其快取子目錄存在，若不存在則遞迴建立 (mkdir -p)
     settings.REPORTS_DIR.mkdir(parents=True, exist_ok=True)
-    (settings.REPORTS_DIR / ".cache").mkdir(parents=True, exist_ok=True)
+    cache_dir = settings.REPORTS_DIR / ".cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+
+    # 初始化共用 diskcache 連線並掛載於 app.state（Service 層仍於每次請求在 router 實例化）
+    osv_cache = await anyio.to_thread.run_sync(lambda: diskcache.Cache(cache_dir / "osv", disk=diskcache.JSONDisk))
+    pypi_cache = await anyio.to_thread.run_sync(lambda: diskcache.Cache(cache_dir / "pypi", disk=diskcache.JSONDisk))
+    app.state.osv_cache = osv_cache
+    app.state.pypi_cache = pypi_cache
 
     # 建立一個全域共用的 AsyncClient 實例並掛載到 app.state
     # 這樣可以實現連線池 (Connection Pooling)，大幅減少建立 TCP/TLS 連線的開銷
@@ -48,38 +58,47 @@ async def lifespan(app: FastAPI):
     client = httpx.AsyncClient(timeout=httpx.Timeout(settings.REQUEST_TIMEOUT))
     app.state.http_client = client
 
-    logger.info("Python Dependency Auditor V1.0 已啟動")
+    logger.info("Python Dependency Auditor V%s 已啟動", __version__)
     logger.info("翻譯模式: %s", settings.TRANSLATION_MODE)
     logger.info("報告目錄: %s", settings.REPORTS_DIR)
 
-    yield  # 伺服器進入運行狀態，在此處等待停止訊號
-
-    # --- 關閉階段 (Shutdown) ---
-    # 伺服器停止時，正確關閉共用 HTTP 客戶端，釋放所有開啟的網路連線
-    await app.state.http_client.aclose()
-    logger.info("應用程式正在關閉...")
+    try:
+        yield  # 伺服器進入運行狀態，在此處等待停止訊號
+    finally:
+        # --- 關閉階段 (Shutdown) ---
+        await app.state.http_client.aclose()
+        await anyio.to_thread.run_sync(osv_cache.close)
+        await anyio.to_thread.run_sync(pypi_cache.close)
+        logger.info("應用程式正在關閉...")
 
 
 app = FastAPI(
     title="Python Dependency Auditor",
     description="自動化 Python 套件資安稽核工具",
-    version="1.0.0",
+    version=__version__,
     lifespan=lifespan,  # 綁定生命週期管理器
 )
 
 # 設定跨來源資源共用 (CORS)
-# 避免前端在不同域名下調用 API 時被瀏覽器攔截
+# 預設 allow_origins=["*"] 搭配 allow_credentials=False，避免違反 CORS 規範
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=settings.ALLOWED_ORIGINS,  # 僅允許設定檔中定義的域名訪問
-    allow_credentials=True,
-    allow_methods=["*"],  # 允許所有 HTTP 方法 (GET, POST, etc.)
-    allow_headers=["*"],  # 允許所有請求標頭
+    allow_origins=settings.ALLOWED_ORIGINS,
+    allow_credentials=settings.CORS_ALLOW_CREDENTIALS,
+    allow_methods=["*"],
+    allow_headers=["*"],
 )
 
-# 速率限制中介軟體 (僅對 POST /api/audit 生效)
-_rate_limiter = InMemoryRateLimiter(max_requests=10000, window_seconds=60)
-app.add_middleware(RateLimitMiddleware, limiter=_rate_limiter)
+# 速率限制中介軟體 (僅對 POST /api/audit 生效，上限由環境變數控制)
+_rate_limiter = InMemoryRateLimiter(
+    max_requests=settings.RATE_LIMIT_MAX_REQUESTS,
+    window_seconds=settings.RATE_LIMIT_WINDOW_SECONDS,
+)
+app.add_middleware(
+    RateLimitMiddleware,
+    limiter=_rate_limiter,
+    trust_proxy_headers=settings.TRUST_PROXY_HEADERS,
+)
 
 # 配置靜態檔案服務 (CSS, JS)
 static_dir = Path(__file__).parent / "static"

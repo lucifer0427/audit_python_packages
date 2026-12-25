@@ -6,9 +6,16 @@ import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
-from app.main import app
+from app.main import _rate_limiter, app
 
 client = TestClient(app)
+
+
+@pytest.fixture(autouse=True)
+def reset_rate_limiter():
+    _rate_limiter._requests.clear()
+    yield
+    _rate_limiter._requests.clear()
 
 
 def test_upload_no_file():
@@ -112,6 +119,7 @@ def test_download_report_path_traversal():
 def test_clear_reports(tmp_path):
     with patch("app.routers.audit.settings") as mock_settings:
         mock_settings.REPORTS_DIR = tmp_path
+        mock_settings.ADMIN_API_KEY = None
 
         (tmp_path / "1.md").touch()
         (tmp_path / "1.pdf").touch()
@@ -252,7 +260,49 @@ def test_download_report_mime_types(tmp_path):
 def test_clear_reports_no_dir(tmp_path):
     with patch("app.routers.audit.settings") as mock_settings:
         mock_settings.REPORTS_DIR = tmp_path / "ghost"
+        mock_settings.ADMIN_API_KEY = None
         with patch.object(Path, "exists", return_value=False):
             response = client.delete("/api/reports")
             assert response.status_code == 200
             assert "無報告可清空" in response.json()["message"]
+
+
+def test_clear_reports_requires_api_key(tmp_path):
+    with patch("app.routers.audit.settings") as mock_settings:
+        mock_settings.REPORTS_DIR = tmp_path
+        mock_settings.ADMIN_API_KEY = "super-secret"
+        (tmp_path / "1.md").touch()
+
+        resp_missing = client.delete("/api/reports")
+        assert resp_missing.status_code == 401
+        assert (tmp_path / "1.md").exists()
+
+        resp_wrong = client.delete("/api/reports", headers={"X-API-Key": "wrong"})
+        assert resp_wrong.status_code == 401
+        assert (tmp_path / "1.md").exists()
+
+        resp_ok = client.delete("/api/reports", headers={"X-API-Key": "super-secret"})
+        assert resp_ok.status_code == 200
+        assert not (tmp_path / "1.md").exists()
+
+
+def test_run_audit_forwards_platform_alias(tmp_path):
+    f = tmp_path / "reqs.txt"
+    f.write_bytes(b"requests==2.31.0")
+
+    with patch("app.routers.audit.AuditService") as MockAuditService:
+        mock_instance = MockAuditService.return_value
+        mock_instance.run_audit_flow = AsyncMock(return_value={"message": "ok"})
+        app.state.http_client = MagicMock()
+
+        with open(f, "rb") as file:
+            response = client.post(
+                "/api/audit",
+                files={"file": ("reqs.txt", file)},
+                data={"python_version": "3.12", "platform": "win_amd64", "force_refresh": "true"},
+            )
+
+        assert response.status_code == 200
+        mock_instance.run_audit_flow.assert_awaited_once_with(
+            b"requests==2.31.0", "reqs.txt", "3.12", "win_amd64", force_refresh=True
+        )

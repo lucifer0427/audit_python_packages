@@ -33,9 +33,33 @@ def test_lifespan(tmp_path):
 
         async def run_lifespan():
             async with lifespan(mock_app):
-                # Check if reports dir was created
-                assert (tmp_path).exists()
-                # Check if http_client was added to state
+                assert tmp_path.exists()
                 assert hasattr(mock_app.state, "http_client")
+                assert hasattr(mock_app.state, "osv_cache")
+                assert hasattr(mock_app.state, "pypi_cache")
 
         asyncio.run(run_lifespan())
+
+
+def test_rate_limiter_proxy_header_and_message():
+    from fastapi import FastAPI
+
+    from app.utils.ratelimit import InMemoryRateLimiter, RateLimitMiddleware
+
+    test_app = FastAPI()
+    limiter = InMemoryRateLimiter(max_requests=1, window_seconds=30)
+    test_app.add_middleware(RateLimitMiddleware, limiter=limiter, trust_proxy_headers=True)
+
+    @test_app.post("/api/audit")
+    async def dummy_audit():
+        return {"ok": True}
+
+    tc = TestClient(test_app)
+    r1 = tc.post("/api/audit", headers={"X-Real-IP": "10.0.0.1"})
+    r2 = tc.post("/api/audit", headers={"X-Real-IP": "10.0.0.2"})
+    r3 = tc.post("/api/audit", headers={"X-Real-IP": "10.0.0.1"})
+
+    assert r1.status_code == 200
+    assert r2.status_code == 200
+    assert r3.status_code == 429
+    assert "上限 1 次/30 秒" in r3.json()["detail"]

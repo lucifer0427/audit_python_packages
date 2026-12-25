@@ -37,18 +37,34 @@ class InMemoryRateLimiter:
 class RateLimitMiddleware(BaseHTTPMiddleware):
     """FastAPI middleware for rate limiting POST /api/audit."""
 
-    def __init__(self, app: ASGIApp, limiter: InMemoryRateLimiter):
+    def __init__(self, app: ASGIApp, limiter: InMemoryRateLimiter, trust_proxy_headers: bool = False):
         super().__init__(app)
         self.limiter = limiter
+        self.trust_proxy_headers = trust_proxy_headers
+
+    def _get_client_ip(self, request: Request) -> str:
+        if self.trust_proxy_headers:
+            real_ip = request.headers.get("x-real-ip", "").strip()
+            if real_ip:
+                return real_ip
+            forwarded_for = request.headers.get("x-forwarded-for", "").strip()
+            if forwarded_for:
+                return forwarded_for.split(",", 1)[0].strip()
+        return request.client.host if request.client else "unknown"
 
     async def dispatch(self, request: Request, call_next):
         if request.method == "POST" and request.url.path == "/api/audit" and self.limiter.max_requests > 0:
-            client_ip = request.client.host if request.client else "unknown"
+            client_ip = self._get_client_ip(request)
             allowed = await self.limiter.is_allowed(client_ip)
             if not allowed:
                 logger.warning("Rate limit exceeded for %s", client_ip)
                 return JSONResponse(
                     status_code=429,
-                    content={"detail": "請求過於頻繁，請稍後再試 (上限 5 次/分鐘)"},
+                    content={
+                        "detail": (
+                            f"請求過於頻繁，請稍後再試 "
+                            f"(上限 {self.limiter.max_requests} 次/{self.limiter.window_seconds} 秒)"
+                        )
+                    },
                 )
         return await call_next(request)
