@@ -23,7 +23,13 @@ class Settings(BaseSettings):
     # === 快取與併發設定 ===
     OSV_CACHE_TTL: int = 43200  # 12 小時
     PYPI_CACHE_TTL: int = 86400  # 24 小時
+    PYTHON_EOL_CACHE_TTL: int = 604800  # 7 天
     PYPI_MAX_CONCURRENCY: int = 15
+    MATRIX_RESOLVE_CONCURRENCY: int = 3
+
+    # === Python 版本設定 ===
+    PYTHON_EOL_API_URL: str = "https://endoflife.date/api/python.json"
+    SUPPORTED_PYTHON_VERSIONS: list[str] = ["3.14t", "3.14", "3.13t", "3.13", "3.12", "3.11", "3.10"]
 
     # === 網路與安全設定 ===
     REQUEST_TIMEOUT: int = 30

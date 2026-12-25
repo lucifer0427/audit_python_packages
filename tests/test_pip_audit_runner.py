@@ -23,6 +23,9 @@ def test_run_pip_audit_success_with_vulns():
         assert len(results["requests"]) == 1
         assert results["requests"][0].vuln_id == "CVE-1"
         assert "django" not in results
+        cmd = mock_run.call_args[0][0]
+        assert "--no-deps" in cmd
+        assert "--disable-pip" in cmd
 
 
 def test_run_pip_audit_success_no_vulns():

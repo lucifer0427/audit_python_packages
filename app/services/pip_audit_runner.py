@@ -41,6 +41,8 @@ def run_pip_audit(requirements_content: str) -> dict[str, list[VulnerabilityInfo
             "pip-audit",
             "-r",
             str(tmp_path),
+            "--no-deps",
+            "--disable-pip",
             "--format",
             "json",
             "--progress-spinner",

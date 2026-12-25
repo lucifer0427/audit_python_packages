@@ -49,8 +49,10 @@ async def lifespan(app: FastAPI):
     # 初始化共用 diskcache 連線並掛載於 app.state（Service 層仍於每次請求在 router 實例化）
     osv_cache = await anyio.to_thread.run_sync(lambda: diskcache.Cache(cache_dir / "osv", disk=diskcache.JSONDisk))
     pypi_cache = await anyio.to_thread.run_sync(lambda: diskcache.Cache(cache_dir / "pypi", disk=diskcache.JSONDisk))
+    meta_cache = await anyio.to_thread.run_sync(lambda: diskcache.Cache(cache_dir / "meta", disk=diskcache.JSONDisk))
     app.state.osv_cache = osv_cache
     app.state.pypi_cache = pypi_cache
+    app.state.meta_cache = meta_cache
 
     # 建立一個全域共用的 AsyncClient 實例並掛載到 app.state
     # 這樣可以實現連線池 (Connection Pooling)，大幅減少建立 TCP/TLS 連線的開銷
@@ -69,6 +71,7 @@ async def lifespan(app: FastAPI):
         await app.state.http_client.aclose()
         await anyio.to_thread.run_sync(osv_cache.close)
         await anyio.to_thread.run_sync(pypi_cache.close)
+        await anyio.to_thread.run_sync(meta_cache.close)
         logger.info("應用程式正在關閉...")
 
 

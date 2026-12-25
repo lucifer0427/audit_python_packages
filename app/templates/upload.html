@@ -34,20 +34,19 @@
                 <button class="file-remove" id="fileRemove" title="移除檔案">✕</button>
             </div>
             <div class="version-selector">
-                <label class="version-label" for="pythonVersion">
-                    🐍 目標 Python 版本
+                <label class="version-label">
+                    🐍 目標 Python 版本 <span class="version-hint">(可複選執行矩陣稽核，或留空自動選擇)</span>
                 </label>
-                <select class="version-select" id="pythonVersion">
-                    <option value="">自動選擇 (不限版本)</option>
-                    <option value="3.14t">Python 3.14 (Free-threading)</option>
-                    <option value="3.14">Python 3.14</option>
-                    <option value="3.13t">Python 3.13 (Free-threading)</option>
-                    <option value="3.13">Python 3.13</option>
-                    <option value="3.12" selected>Python 3.12</option>
-                    <option value="3.11">Python 3.11</option>
-                    <option value="3.10">Python 3.10</option>
-                    <option value="3.9">Python 3.9</option>
-                </select>
+                <div class="version-checkbox-grid" id="pythonVersionsGrid">
+                    <label class="version-chip"><input type="checkbox" name="pyVersion" value="3.14t"><span>3.14t</span></label>
+                    <label class="version-chip"><input type="checkbox" name="pyVersion" value="3.14"><span>3.14</span></label>
+                    <label class="version-chip"><input type="checkbox" name="pyVersion" value="3.13t"><span>3.13t</span></label>
+                    <label class="version-chip"><input type="checkbox" name="pyVersion" value="3.13"><span>3.13</span></label>
+                    <label class="version-chip"><input type="checkbox" name="pyVersion" value="3.12" checked><span>3.12</span></label>
+                    <label class="version-chip"><input type="checkbox" name="pyVersion" value="3.11"><span>3.11</span></label>
+                    <label class="version-chip"><input type="checkbox" name="pyVersion" value="3.10"><span>3.10</span></label>
+                </div>
+                <input type="text" class="custom-version-input" id="customPythonVersions" placeholder="自訂新版本（逗號分隔，例如：3.15, 3.16t）">
             </div>
             <div class="version-selector">
                 <label class="version-label" for="platformInfo">
@@ -98,6 +97,7 @@
                 <a class="download-btn" id="downloadPdfBtn" href="#" download>📥 下載 (.pdf)</a>
                 <a class="download-btn" id="downloadReqBtn" href="#" download style="display:none">📥 新 requirements.txt</a>
             </div>
+            <div class="matrix-downloads" id="matrixDownloads" style="display:none"></div>
             <div class="error-message" id="errorMessage"></div>
         </div>
 

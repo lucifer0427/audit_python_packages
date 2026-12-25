@@ -169,6 +169,32 @@ class PyPIClient:
 
         return None
 
+    def _parse_cp_version_tuple(self, tag: str) -> tuple[int, int] | None:
+        """從 cp311 或 3.12 解析 (major, minor) tuple。"""
+        clean = tag.rstrip("t")
+        if clean.startswith("cp") and clean[2:].isdigit():
+            digits = clean[2:]
+            if len(digits) >= 2:
+                return (int(digits[0]), int(digits[1:]))
+        if "." in clean:
+            parts = clean.split(".")
+            if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+                return (int(parts[0]), int(parts[1]))
+        return None
+
+    def _is_abi3_compatible(self, py_tags: list[str], abi_tags: list[str], python_version: str | None) -> bool:
+        """判斷 cp3x-abi3-<plat>.whl 是否向下相容目標 Python 版本（非 free-threaded）。"""
+        if "abi3" not in abi_tags or not python_version or python_version.endswith("t"):
+            return False
+        target = self._parse_cp_version_tuple(python_version)
+        if target is None:
+            return False
+        for tag in py_tags:
+            min_ver = self._parse_cp_version_tuple(tag)
+            if min_ver is not None and target >= min_ver:
+                return True
+        return False
+
     def _extract_download_url(
         self,
         data: dict,
@@ -178,7 +204,7 @@ class PyPIClient:
         target_platform: str = "",
     ) -> tuple[str, str]:
         """
-        提取離線下載連結，優先匹配指定平台 (預設 Windows AMD64)
+        提取離線下載連結，優先匹配指定平台與 Python 版本（支援 abi3 與 free-threading）
         """
         urls = data.get("urls", [])
         if not urls:
@@ -189,8 +215,9 @@ class PyPIClient:
         is_freethreaded_requested = bool(python_version and "t" in python_version)
 
         # 建立分類桶，用於後續按優先級選擇
-        exact_win_amd64 = []
-        any_win_amd64 = []
+        exact_platform_whl = []
+        abi3_platform_whl = []
+        any_platform_whl = []
         universal_whl = []
         any_whl = []
         sdist = []
@@ -204,23 +231,18 @@ class PyPIClient:
                 # Wheel 檔名格式: {dist}-{ver}(-{build})?-{py}-{abi}-{plat}.whl
                 parts = fn_lower[:-4].split("-")
                 if len(parts) >= 5:
-                    # 正常格式，倒數三個部分分別是 python tag, abi tag, platform tag
                     py_tags = parts[-3].split(".")
                     abi_tags = parts[-2].split(".")
                     platform_tag = parts[-1]
                 elif len(parts) == 4:
-                    # 某些測試或舊格式可能只有 4 部分 (缺少 ABI)
                     py_tags = parts[-2].split(".")
                     abi_tags = ["none"]
                     platform_tag = parts[-1]
                 else:
                     continue
 
-                # 檢查是否為 freethreaded (ABI 標籤以 't' 結尾，如 cp313t)
                 is_freethreaded_wheel = any(t.endswith("t") and t.startswith("cp") for t in py_tags + abi_tags)
 
-                # 核心修正：如果用戶沒要求 freethreaded，則跳過帶有 't' 標籤的 wheel
-                # 避免 cp314 誤匹配到 cp314t
                 if is_freethreaded_wheel and not is_freethreaded_requested:
                     continue
 
@@ -228,9 +250,11 @@ class PyPIClient:
                     any_whl.append((url, filename))
                 elif target_platform in platform_tag:
                     if requested_cp_tags and any(tag in py_tags or tag in abi_tags for tag in requested_cp_tags):
-                        exact_win_amd64.append((url, filename))
+                        exact_platform_whl.append((url, filename))
+                    elif self._is_abi3_compatible(py_tags, abi_tags, python_version):
+                        abi3_platform_whl.append((url, filename))
                     else:
-                        any_win_amd64.append((url, filename))
+                        any_platform_whl.append((url, filename))
                 elif "none" in abi_tags and platform_tag == "any":
                     universal_whl.append((url, filename))
                 else:
@@ -238,8 +262,7 @@ class PyPIClient:
             elif fn_lower.endswith((".tar.gz", ".zip")):
                 sdist.append((url, filename))
 
-        # 按優先級排序返回
-        for candidates in [exact_win_amd64, universal_whl, any_win_amd64, any_whl, sdist]:
+        for candidates in [exact_platform_whl, abi3_platform_whl, universal_whl, any_platform_whl, any_whl, sdist]:
             if candidates:
                 url, filename = candidates[0]
                 return (url, filename)

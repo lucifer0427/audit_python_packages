@@ -77,34 +77,16 @@ _env.filters["truncate_text"] = truncate
 _env.filters["escape_html"] = escape_html
 
 
-def generate_report(report: AuditReport, resolved_reqs: bytes | None = None) -> tuple[Path, Path, Path, Path | None]:
+def generate_report(
+    report: AuditReport,
+    resolved_reqs: bytes | None = None,
+    resolved_reqs_by_version: dict[str, bytes] | None = None,
+) -> tuple[Path, Path, Path, Path | None]:
     """生成 Markdown, HTML 與 PDF 稽核報告，以及更新後的 requirements.txt
-
-    本函數負責將稽核結果物件轉化為可閱讀的最終文件。
-    產出流程：Jinja2 模板渲染 $\to$ Markdown 檔案 $\to$ Markdown 轉 HTML $\to$ HTML 轉 PDF。
-
-    Args:
-        report: 包含所有稽核數據的 AuditReport 模型
-        resolved_reqs: 解析後的完整遞迴相依性內容，用於提供下載
 
     Returns:
         (markdown_filepath, html_filepath, pdf_filepath, resolved_reqs_filepath)
     """
-    # 1. 渲染 Markdown
-    template = _env.get_template("report.md.j2")
-    content = template.render(
-        app_version=__version__,
-        report_date=report.report_date,
-        source_file=report.source_file,
-        total_packages=report.total_packages,
-        vuln_count=report.vuln_count,
-        python_version=report.python_version,
-        platform=report.platform,
-        packages=report.packages,
-        added_packages=report.added_packages,
-    )
-
-    # 2. 儲存 Markdown 檔案
     reports_dir = settings.REPORTS_DIR
     reports_dir.mkdir(parents=True, exist_ok=True)
 
@@ -117,6 +99,33 @@ def generate_report(report: AuditReport, resolved_reqs: bytes | None = None) -> 
         filename = f"{timestamp}_security_audit_report_{counter}.md"
         filepath = reports_dir / filename
         counter += 1
+
+    # 先儲存各版本鎖定檔，以便將檔名填入跨版本矩陣表格
+    if resolved_reqs_by_version:
+        stem = filename.replace(".md", "")
+        for row in report.version_matrix:
+            if row.success and row.python_version in resolved_reqs_by_version:
+                ver_tag = row.python_version.replace(".", "")
+                ver_filename = f"resolved_py{ver_tag}_{stem}.txt"
+                (reports_dir / ver_filename).write_bytes(resolved_reqs_by_version[row.python_version])
+                row.resolved_filename = ver_filename
+
+    # 1. 渲染 Markdown
+    template = _env.get_template("report.md.j2")
+    content = template.render(
+        app_version=__version__,
+        report_date=report.report_date,
+        source_file=report.source_file,
+        total_packages=report.total_packages,
+        vuln_count=report.vuln_count,
+        python_version=report.python_version,
+        python_versions=report.python_versions,
+        platform=report.platform,
+        packages=report.packages,
+        added_packages=report.added_packages,
+        version_matrix=report.version_matrix,
+        version_diffs=report.version_diffs,
+    )
 
     filepath.write_text(content, encoding="utf-8")
 
@@ -137,8 +146,7 @@ def generate_report(report: AuditReport, resolved_reqs: bytes | None = None) -> 
     html_filepath = reports_dir / html_filename
     html_filepath.write_text(full_html, encoding="utf-8")
 
-    # 4. 儲存解析後的 requirements.txt
-    # 將 uv 解析出的完整依賴清單儲存為檔案，讓使用者可以下載並直接用於環境部署
+    # 4. 儲存主解析後的 requirements.txt
     resolved_reqs_path = None
     if resolved_reqs:
         resolved_filename = f"resolved_{filename.replace('.md', '.txt')}"
