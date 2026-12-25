@@ -158,3 +158,14 @@ def test_extract_download_url():
     url, filename = client._extract_download_url(data_no_match, "1.0.0", "pkg", None)
     assert "pypi.org" in url
     assert filename == ""
+
+    # Test universal wheel preferred over unrelated platform wheel when target_platform is given
+    data_mixed = {
+        "urls": [
+            {"filename": "pkg-1.0.0-cp312-cp312-manylinux_2_17_x86_64.whl", "url": "http://linux"},
+            {"filename": "pkg-1.0.0-py3-none-any.whl", "url": "http://univ"},
+        ]
+    }
+    url, filename = client._extract_download_url(data_mixed, "1.0.0", "pkg", "3.12", target_platform="win_amd64")
+    assert filename == "pkg-1.0.0-py3-none-any.whl"
+    assert url == "http://univ"

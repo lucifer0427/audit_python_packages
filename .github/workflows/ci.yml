@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  quality:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install system dependencies for WeasyPrint
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libcairo2 libpango-1.0-0 libpangocairo-1.0-0 \
+            libgdk-pixbuf-xlib-2.0-0 shared-mime-info fonts-noto-cjk
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt -r requirements-dev.txt
+
+      - name: Ruff lint & format check
+        run: |
+          ruff check .
+          ruff format --check .
+
+      - name: Run tests with coverage
+        run: |
+          coverage run -m pytest tests/ -v
+          coverage report
+
+      - name: Bandit security scan
+        run: |
+          bandit -r app/ -ll
+
+      - name: pip-audit dependency scan
+        # CVE-2026-137940 (GHSA-rr9w-vmjp-9cg9, MODERATE, 2026-12-22):
+        # Transitive dep via weasyprint -> pillow 13.0.0; no fixed release on PyPI yet.
+        # Only affects ImageMath divide/modulo on crafted mode-I TIFFs (unused here).
+        # Remove this ignore once pillow > 13.0.0 is released.
+        run: |
+          pip-audit -r requirements.txt --ignore-vuln CVE-2026-137940

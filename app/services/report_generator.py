@@ -8,11 +8,60 @@ import markdown
 from jinja2 import Environment, FileSystemLoader
 from weasyprint import CSS, HTML
 
+from app import __version__
 from app.config import settings
 from app.models.schemas import AuditReport
 from app.utils.sanitizer import escape_html, sanitize_for_table, truncate
 
 logger = logging.getLogger(__name__)
+
+# 內嵌精簡 GitHub 風格樣式，確保 HTML 報告在純內網離線環境也能正常閱讀
+_INLINE_HTML_CSS = """
+body {
+    box-sizing: border-box;
+    min-width: 200px;
+    max-width: 1120px;
+    margin: 0 auto;
+    padding: 40px 32px;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans CJK TC", "Microsoft JhengHei", "PingFang TC", Helvetica, Arial, sans-serif;
+    font-size: 14px;
+    line-height: 1.6;
+    color: #1f2328;
+    background-color: #ffffff;
+}
+h1, h2, h3 {
+    margin-top: 24px;
+    margin-bottom: 12px;
+    font-weight: 600;
+    line-height: 1.25;
+    color: #1f2328;
+}
+h1 { font-size: 1.9em; padding-bottom: 0.3em; border-bottom: 1px solid #d1d9e0; }
+h2 { font-size: 1.4em; padding-bottom: 0.25em; border-bottom: 1px solid #d1d9e0; }
+h3 { font-size: 1.15em; }
+p, blockquote, ul, ol, table { margin-top: 0; margin-bottom: 16px; }
+blockquote {
+    padding: 0 1em;
+    color: #59636e;
+    border-left: 0.25em solid #d1d9e0;
+    margin-left: 0;
+}
+hr { height: 2px; border: 0; background-color: #d1d9e0; margin: 24px 0; }
+a { color: #0969da; text-decoration: none; }
+a:hover { text-decoration: underline; }
+table { width: 100%; border-collapse: collapse; border-spacing: 0; display: block; overflow-x: auto; }
+th, td { padding: 8px 12px; border: 1px solid #d1d9e0; text-align: left; vertical-align: top; }
+th { font-weight: 600; background-color: #f6f8fa; }
+tr:nth-child(2n) { background-color: #f6f8fa; }
+code {
+    padding: 0.15em 0.35em;
+    font-size: 88%;
+    background-color: #eff1f3;
+    border-radius: 4px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+@media print { body { padding: 0; max-width: none; } table { display: table; } }
+"""
 
 # 初始化 Jinja2 環境
 _template_dir = Path(__file__).resolve().parent.parent / "templates"
@@ -42,9 +91,9 @@ def generate_report(report: AuditReport, resolved_reqs: bytes | None = None) -> 
         (markdown_filepath, html_filepath, pdf_filepath, resolved_reqs_filepath)
     """
     # 1. 渲染 Markdown
-    # 使用 Jinja2 模板將數據注入 report.md.j2，生成專業格式的 Markdown 文本
     template = _env.get_template("report.md.j2")
     content = template.render(
+        app_version=__version__,
         report_date=report.report_date,
         source_file=report.source_file,
         total_packages=report.total_packages,
@@ -59,11 +108,9 @@ def generate_report(report: AuditReport, resolved_reqs: bytes | None = None) -> 
     reports_dir = settings.REPORTS_DIR
     reports_dir.mkdir(parents=True, exist_ok=True)
 
-    # 使用時間戳記作為檔名，避免多個使用者上傳時檔案衝突
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     filename = f"{timestamp}_security_audit_report.md"
 
-    # 處理極端情況：若同一秒內產生多份報告，則加上序號 (_1, _2 ...)
     filepath = reports_dir / filename
     counter = 1
     while filepath.exists():
@@ -73,21 +120,14 @@ def generate_report(report: AuditReport, resolved_reqs: bytes | None = None) -> 
 
     filepath.write_text(content, encoding="utf-8")
 
-    # 3. 轉換為 HTML 格式
-    # 使用 markdown 函式庫將 MD 轉為 HTML，並包裹在包含 GitHub-style CSS 的完整 HTML 頁面中
-    # 這使得報告在瀏覽器中開啟時具有極佳的視覺效果
+    # 3. 轉換為離線可用的 HTML 格式 (內嵌樣式，不依賴外部 CDN)
     html_content = markdown.markdown(content, extensions=["tables", "fenced_code"])
     full_html = f"""<!DOCTYPE html>
-<html>
+<html lang="zh-Hant">
 <head>
     <meta charset="utf-8">
     <title>Security Audit Report</title>
-    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/github-markdown-css/5.5.0/github-markdown-light.min.css">
-    <style>
-        body {{ box-sizing: border-box; min-width: 200px; max-width: 980px; margin: 0 auto; padding: 45px; }}
-        .markdown-body {{ box-sizing: border-box; min-width: 200px; max-width: 980px; margin: 0 auto; padding: 45px; }}
-        @media print {{ .markdown-body {{ padding: 0; }} }}
-    </style>
+    <style>{_INLINE_HTML_CSS}</style>
 </head>
 <body class="markdown-body">
     {html_content}

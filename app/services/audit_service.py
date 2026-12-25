@@ -6,6 +6,8 @@
 import asyncio
 import logging
 from datetime import datetime
+from pathlib import Path
+from urllib.parse import urlparse
 
 import anyio
 
@@ -41,7 +43,12 @@ class AuditService:
         self.translator = translator
 
     async def run_audit_flow(
-        self, file_content: bytes, filename: str, python_version: str = "", platform: str = ""
+        self,
+        file_content: bytes,
+        filename: str,
+        python_version: str = "",
+        platform: str = "",
+        force_refresh: bool = False,
     ) -> dict:
         """
         執行完整的稽核流程工作流
@@ -68,14 +75,16 @@ class AuditService:
             file_content, python_version, platform, original_packages
         )
 
-        # 3. 查詢 PyPI 取得套件資訊 (非同步併發)
-        pypi_data = await self._fetch_pypi_metadata(packages, python_version)
+        # 3. 查詢 PyPI 取得套件資訊 (非同步併發，受 Semaphore 限制)
+        pypi_data = await self._fetch_pypi_metadata(packages, python_version, force_refresh=force_refresh)
 
         # 4. 解析版本
         resolved_packages = self._resolve_versions(packages, pypi_data)
 
-        # 5. 查詢 OSV 漏洞 + pip-audit + 合併
-        merged_vulns = await self._scan_vulnerabilities(resolved_packages, resolved_reqs_content, file_content)
+        # 5. 查詢 OSV 漏洞 (batch) + pip-audit + 合併
+        merged_vulns = await self._scan_vulnerabilities(
+            resolved_packages, resolved_reqs_content, file_content, force_refresh=force_refresh
+        )
 
         # 6. 翻譯功能摘要 (非同步)
         translations = await self._translate_summaries(packages, pypi_data)
@@ -117,11 +126,18 @@ class AuditService:
 
         return resolved_reqs_content, packages, added_packages, offline_urls
 
-    async def _fetch_pypi_metadata(self, packages: list, python_version: str) -> dict[str, dict]:
-        pypi_tasks = [
-            self.pypi_client.get_package_info(pkg.name, pkg.version, python_version or None) for pkg in packages
-        ]
-        pypi_results = await asyncio.gather(*pypi_tasks, return_exceptions=True)
+    async def _fetch_pypi_metadata(
+        self, packages: list, python_version: str, force_refresh: bool = False
+    ) -> dict[str, dict]:
+        semaphore = asyncio.Semaphore(settings.PYPI_MAX_CONCURRENCY)
+
+        async def _fetch_one(pkg: PackageInfo):
+            async with semaphore:
+                return await self.pypi_client.get_package_info(
+                    pkg.name, pkg.version, python_version or None, force_refresh=force_refresh
+                )
+
+        pypi_results = await asyncio.gather(*[_fetch_one(pkg) for pkg in packages], return_exceptions=True)
 
         pypi_data: dict[str, dict] = {}
         for idx, pkg in enumerate(packages):
@@ -134,21 +150,19 @@ class AuditService:
         return pypi_data
 
     async def _scan_vulnerabilities(
-        self, resolved_packages: dict, resolved_reqs_content: bytes | None, file_content: bytes
+        self,
+        resolved_packages: dict,
+        resolved_reqs_content: bytes | None,
+        file_content: bytes,
+        force_refresh: bool = False,
     ) -> dict[str, list]:
-        osv_tasks = [
-            self.osv_client.query_vulnerabilities(name, version) for name, version in resolved_packages.items()
-        ]
-        osv_query_results = await asyncio.gather(*osv_tasks, return_exceptions=True)
-
-        osv_results: dict[str, list] = {}
-        for idx, name in enumerate(resolved_packages.keys()):
-            if isinstance(osv_query_results[idx], Exception):
-                logger.error("OSV 查詢失敗 [%s]: %s", name, osv_query_results[idx])
-                continue
-            vulns = osv_query_results[idx]
-            if vulns:
-                osv_results[name] = vulns
+        try:
+            osv_results = await self.osv_client.query_vulnerabilities_batch(
+                resolved_packages, force_refresh=force_refresh
+            )
+        except Exception as e:
+            logger.error("OSV 批次查詢失敗: %s", e)
+            osv_results = {}
 
         if resolved_reqs_content is not None:
             audit_text = resolved_reqs_content.decode("utf-8", errors="replace")
@@ -183,6 +197,15 @@ class AuditService:
             snyk_url = f"{settings.SNYK_BASE_URL}/{pkg.name}"
             snyk_status = f"{len(pkg_vulns)} 個漏洞" if pkg_vulns else "Pass"
 
+            pip_url = offline_urls.get(pkg.name.lower())
+            if pip_url:
+                download_url = pip_url
+                parsed_name = Path(urlparse(pip_url).path).name
+                download_filename = parsed_name if parsed_name.endswith((".whl", ".tar.gz", ".zip")) else ""
+            else:
+                download_url = info.get("download_url", "")
+                download_filename = info.get("download_filename", "")
+
             audit_results.append(
                 AuditResult(
                     index=idx,
@@ -195,8 +218,8 @@ class AuditService:
                     vulnerabilities=pkg_vulns,
                     snyk_url=snyk_url,
                     snyk_status=snyk_status,
-                    download_url=offline_urls.get(pkg.name.lower(), info.get("download_url", "")),
-                    download_filename=info.get("download_filename", ""),
+                    download_url=download_url,
+                    download_filename=download_filename,
                 )
             )
         return audit_results

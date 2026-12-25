@@ -5,9 +5,10 @@
 
 import logging
 import platform as std_platform
+import secrets
 from datetime import datetime
 
-from fastapi import APIRouter, Form, HTTPException, Request, UploadFile
+from fastapi import APIRouter, Form, Header, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 
 from app.config import settings
@@ -28,7 +29,8 @@ async def run_audit(
     request: Request,
     file: UploadFile,
     python_version: str = Form(default=""),
-    platform_var: str = Form(default=""),
+    platform_var: str = Form(default="", alias="platform"),
+    force_refresh: bool = Form(default=False),
 ):
     """
     上傳 requirements.txt 執行資安稽核
@@ -52,17 +54,25 @@ async def run_audit(
     if not platform_var:
         platform_var = f"linux_{std_platform.machine()}"
 
-    logger.info("收到稽核請求: %s (%d bytes)", file.filename, len(content))
+    logger.info(
+        "收到稽核請求: %s (%d bytes, platform=%s, force_refresh=%s)",
+        file.filename,
+        len(content),
+        platform_var,
+        force_refresh,
+    )
 
     # 將複雜的業務邏輯委託給 AuditService 處理，保持路由層 (Controller) 僅負責請求分發與結果回傳
     try:
         # --- 相依性注入 (Dependency Injection) ---
-        # 從 FastAPI 的 app.state 中獲取在 lifespan 初始化時建立的共用 HTTP 客戶端
+        # 從 FastAPI 的 app.state 中獲取在 lifespan 初始化時建立的共用 HTTP 客戶端與快取連線
         http_client = request.app.state.http_client
+        osv_cache = getattr(request.app.state, "osv_cache", None)
+        pypi_cache = getattr(request.app.state, "pypi_cache", None)
 
-        # 根據單一職責原則，實例化各個底層服務組件
-        osv_client_inst = OSVClient(http_client)
-        pypi_client_inst = PyPIClient(http_client)
+        # 根據 AGENTS.md 規範，Service 在 router 層每次請求實例化，不掛在 app.state
+        osv_client_inst = OSVClient(http_client, cache=osv_cache)
+        pypi_client_inst = PyPIClient(http_client, cache=pypi_cache)
 
         # 根據設定檔 (settings) 決定使用哪一種 LLM 客戶端 (Gemini / OpenAI) 進行翻譯
         llm_client_inst = create_llm_client(
@@ -80,7 +90,9 @@ async def run_audit(
         )
 
         # 呼叫核心工作流，回傳包含報告下載連結的摘要結果
-        result = await audit_service.run_audit_flow(content, file.filename, python_version, platform_var)
+        result = await audit_service.run_audit_flow(
+            content, file.filename, python_version, platform_var, force_refresh=force_refresh
+        )
         return JSONResponse(content=result)
     except ValueError as e:
         # 捕捉由 AuditService 拋出的已知業務驗證錯誤 (例如 requirements 解析失敗)
@@ -159,10 +171,18 @@ async def download_report(filename: str):
 
 
 @router.delete("/reports")
-async def clear_reports():
+async def clear_reports(x_api_key: str | None = Header(default=None, alias="X-API-Key")):
     """
-    清空所有歷史報告 (刪除 .md 與 .pdf 檔案)
+    清空所有歷史報告 (刪除 .md, .pdf, .html 與 .txt 檔案)
+
+    若環境變數 ADMIN_API_KEY 有設定，必須於 Header 提供相符的 X-API-Key。
     """
+    if settings.ADMIN_API_KEY:
+        if not x_api_key or not secrets.compare_digest(x_api_key, settings.ADMIN_API_KEY):
+            raise HTTPException(status_code=401, detail="需要有效的管理員 API Key (X-API-Key)")
+    else:
+        logger.warning("ADMIN_API_KEY 未設定，DELETE /api/reports 目前處於未受保護狀態")
+
     reports_dir = settings.REPORTS_DIR
     if not reports_dir.exists():
         return {"message": "無報告可清空"}

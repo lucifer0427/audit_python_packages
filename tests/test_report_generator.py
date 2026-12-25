@@ -27,7 +27,11 @@ def test_generate_report(tmp_path):
     assert reqs is not None
     assert reqs.exists()
     assert "urllib3" in md.read_text("utf-8")
-    assert "<html" in html.read_text("utf-8")
+    assert "V1.2.0" in md.read_text("utf-8")
+    html_text = html.read_text("utf-8")
+    assert "<html" in html_text
+    assert "<style>" in html_text
+    assert "cdnjs.cloudflare.com" not in html_text
     mock_html.assert_called_once()
 
 
