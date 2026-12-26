@@ -10,15 +10,37 @@
  > **相依性補足**: 新增了 {{ added_packages | length }} 個相依套件
  {% endif -%}
  
- ---
+---
 
+{% if version_matrix -%}
+## 🐍 跨版本相容性矩陣
+
+| Python 版本 | 依賴解析 | 套件總數 | 漏洞套件數 | 缺 Binary Wheel | 鎖定檔 / 錯誤原因 |
+| :--- | :---: | :---: | :---: | :--- | :--- |
+{% for row in version_matrix -%}
+| {{ row.python_version }} | {% if row.success %}✅ 成功{% else %}❌ 失敗{% endif %} | {% if row.success %}{{ row.total_packages }}{% else %}—{% endif %} | {% if row.success %}{{ row.vuln_count }}{% else %}—{% endif %} | {% if row.success %}{% if row.missing_wheels %}{{ row.missing_wheels | join(', ') | sanitize | truncate_text(120) }}{% else %}無{% endif %}{% else %}{{ (row.error_message or '解析失敗') | sanitize | truncate_text(120) }}{% endif %} | {% if row.resolved_filename %}`{{ row.resolved_filename }}`{% else %}—{% endif %} |
+{% endfor %}
+
+{% if version_diffs -%}
+## 🔀 跨版本套件差異
+
+| 📦 套件名稱 |{% for ver in version_diffs[0].versions.keys() %} {{ ver }} |{% endfor %}
+| :--- |{% for _ in version_diffs[0].versions.keys() %} :---: |{% endfor %}
+{% for diff in version_diffs -%}
+| {{ diff.name }} |{% for val in diff.versions.values() %} {{ val }} |{% endfor %}
+{% endfor %}
+{% endif %}
+
+---
+
+{% endif -%}
 
 ## 📊 稽核總覽
 
-| # | 📦 套件名稱 | 📝 功能簡介 (中) | ⚖️ License | 🔗 原始碼倉庫 | 🛡️ Snyk 漏洞稽核 | 🚀 離線下載 |
-|---|-------------|-----------------|-----------|-------------|------------------|------------|
+| # | 📦 套件名稱 | 📝 功能簡介 (中) | ⚖️ License | 🔗 原始碼倉庫 | 🛡️ Snyk 漏洞稽核 | 🚀 離線下載 / 相容性 |
+|---|-------------|-----------------|-----------|-------------|------------------|----------------------|
 {% for pkg in packages -%}
-| {{ pkg.index }} | [{{ pkg.name | escape_html }}](https://pypi.org/project/{{ pkg.name | escape_html }}/{{ pkg.version | escape_html }}/) ({{ pkg.version | escape_html }}) | {{ pkg.summary_zh | sanitize | escape_html }} | {{ pkg.license_type | sanitize | truncate_text(80) | escape_html }} | {% if pkg.source_repo %}[Repo]({{ pkg.source_repo | escape_html }}){% else %}N/A{% endif %} | [Snyk]({{ pkg.snyk_url | escape_html }}) {{ pkg.snyk_status | escape_html }} | {% if pkg.download_filename %}[{{ pkg.download_filename | escape_html }}]({{ pkg.download_url | escape_html }}){% else %}[Download]({{ pkg.download_url | escape_html }}){% endif %} |
+| {{ pkg.index }} | [{{ pkg.name | escape_html }}](https://pypi.org/project/{{ pkg.name | escape_html }}/{{ pkg.version | escape_html }}/) ({{ pkg.version | escape_html }}) | {{ pkg.summary_zh | sanitize | escape_html }} | {{ pkg.license_type | sanitize | truncate_text(80) | escape_html }} | {% if pkg.source_repo %}[Repo]({{ pkg.source_repo | escape_html }}){% else %}N/A{% endif %} | [Snyk]({{ pkg.snyk_url | escape_html }}) {{ pkg.snyk_status | escape_html }} | {% if pkg.download_filename %}[{{ pkg.download_filename | escape_html }}]({{ pkg.download_url | escape_html }}){% else %}[Download]({{ pkg.download_url | escape_html }}){% endif %}{% if pkg.compat_status %} ({{ pkg.compat_status | escape_html }}){% endif %} |
 {% endfor %}
 
  ---

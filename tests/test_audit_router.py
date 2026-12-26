@@ -306,3 +306,54 @@ def test_run_audit_forwards_platform_alias(tmp_path):
         mock_instance.run_audit_flow.assert_awaited_once_with(
             b"requests==2.31.0", "reqs.txt", "3.12", "win_amd64", force_refresh=True
         )
+
+
+def test_run_audit_matrix_routing(tmp_path):
+    f = tmp_path / "reqs.txt"
+    f.write_bytes(b"requests==2.31.0")
+
+    with patch("app.routers.audit.AuditService") as MockAuditService:
+        mock_instance = MockAuditService.return_value
+        mock_instance.run_matrix_audit_flow = AsyncMock(return_value={"message": "matrix ok"})
+        app.state.http_client = MagicMock()
+
+        with open(f, "rb") as file:
+            response = client.post(
+                "/api/audit",
+                files={"file": ("reqs.txt", file)},
+                data={"python_versions": "3.11,3.12,3.13t", "platform": "win_amd64"},
+            )
+
+        assert response.status_code == 200
+        assert response.json() == {"message": "matrix ok"}
+        mock_instance.run_matrix_audit_flow.assert_awaited_once_with(
+            b"requests==2.31.0", "reqs.txt", ["3.11", "3.12", "3.13t"], "win_amd64", force_refresh=False
+        )
+
+
+def test_run_audit_invalid_python_version(tmp_path):
+    f = tmp_path / "reqs.txt"
+    f.write_bytes(b"requests==2.31.0")
+
+    with open(f, "rb") as file:
+        response = client.post(
+            "/api/audit",
+            files={"file": ("reqs.txt", file)},
+            data={"python_versions": "3.12,invalid_ver"},
+        )
+
+    assert response.status_code == 400
+    assert "無效的 Python 版本格式" in response.json()["detail"]
+
+
+def test_get_python_versions_endpoint():
+    with patch("app.routers.audit.PythonVersionService") as MockService:
+        mock_instance = MockService.return_value
+        mock_instance.get_available_versions = AsyncMock(
+            return_value={"source": "fallback", "versions": [{"version": "3.12"}]}
+        )
+        app.state.http_client = MagicMock()
+
+        response = client.get("/api/meta/python-versions")
+        assert response.status_code == 200
+        assert response.json()["versions"] == [{"version": "3.12"}]

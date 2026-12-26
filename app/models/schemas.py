@@ -33,6 +33,36 @@ class VulnerabilityInfo(BaseModel):
     snyk_url: str | None = None
 
 
+class ResolutionResult(BaseModel):
+    """單一 Python 版本的依賴解析結果（保留失敗診斷資訊）"""
+
+    python_version: str = ""
+    success: bool
+    packages: list[tuple[str, str]] = []
+    resolved_bytes: bytes | None = None
+    error_message: str | None = None
+    missing_wheels: list[str] = []
+
+
+class VersionMatrixRow(BaseModel):
+    """跨版本相容性矩陣的單一版本摘要列"""
+
+    python_version: str
+    success: bool
+    total_packages: int = 0
+    vuln_count: int = 0
+    missing_wheels: list[str] = []
+    error_message: str | None = None
+    resolved_filename: str | None = None
+
+
+class VersionDiffRow(BaseModel):
+    """跨版本套件差異列（僅包含版本號不同或非全版本皆有的套件）"""
+
+    name: str
+    versions: dict[str, str]
+
+
 class AuditResult(BaseModel):
     """單一套件的稽核結果"""
 
@@ -48,6 +78,7 @@ class AuditResult(BaseModel):
     snyk_status: str = "Pass"  # "Pass" / "X個漏洞"
     download_url: str = ""  # 離線下載連結
     download_filename: str = ""  # 下載檔案名稱
+    compat_status: str = ""  # 三態相容標記
 
 
 class AuditReport(BaseModel):
@@ -58,8 +89,11 @@ class AuditReport(BaseModel):
     total_packages: int
     vuln_count: int
     python_version: str = ""  # 使用者選擇的 Python 版本
+    python_versions: list[str] = []  # 多版本矩陣清單
     platform: str = "win_amd64"  # 目標平台
     packages: list[AuditResult]
     resolved_requirements_file: str | None = None
     added_packages: list[str] = []
     removed_packages: list[str] = []
+    version_matrix: list[VersionMatrixRow] = []
+    version_diffs: list[VersionDiffRow] = []

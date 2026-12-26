@@ -68,6 +68,46 @@ function formatBytes(bytes) {
     return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + ' ' + sizes[i];
 }
 
+const pythonVersionsGrid = document.getElementById('pythonVersionsGrid');
+const customPythonVersions = document.getElementById('customPythonVersions');
+const matrixDownloads = document.getElementById('matrixDownloads');
+
+async function loadPythonVersions() {
+    if (!pythonVersionsGrid) return;
+    try {
+        const resp = await fetch('/api/meta/python-versions');
+        if (!resp.ok) return;
+        const data = await resp.json();
+        if (!Array.isArray(data.versions) || data.versions.length === 0) return;
+        pythonVersionsGrid.innerHTML = data.versions.map((item) => {
+            const ver = escapeHtml(item.version);
+            const checked = item.version === '3.12' ? 'checked' : '';
+            const badge = item.is_latest && !item.free_threaded
+                ? '<span class="version-badge latest">最新</span>'
+                : item.is_eol
+                    ? '<span class="version-badge eol">EOL</span>'
+                    : '';
+            return `<label class="version-chip"><input type="checkbox" name="pyVersion" value="${ver}" ${checked}><span>${ver}</span>${badge}</label>`;
+        }).join('');
+    } catch {
+        // 離線或請求失敗時保留頁面靜態預設選項
+    }
+}
+
+function collectSelectedVersions() {
+    const selected = [];
+    document.querySelectorAll('input[name="pyVersion"]:checked').forEach((el) => {
+        if (el.value && !selected.includes(el.value)) selected.push(el.value);
+    });
+    if (customPythonVersions && customPythonVersions.value.trim()) {
+        customPythonVersions.value.split(',').forEach((part) => {
+            const v = part.trim();
+            if (v && !selected.includes(v)) selected.push(v);
+        });
+    }
+    return selected;
+}
+
 // ===== 提交稽核 =====
 submitBtn.addEventListener('click', async () => {
     if (!selectedFile) return;
@@ -90,7 +130,12 @@ submitBtn.addEventListener('click', async () => {
     try {
         const formData = new FormData();
         formData.append('file', selectedFile);
-        formData.append('python_version', document.getElementById('pythonVersion').value);
+        const versions = collectSelectedVersions();
+        if (versions.length >= 2) {
+            formData.append('python_versions', versions.join(','));
+        } else {
+            formData.append('python_version', versions[0] || '');
+        }
         formData.append('platform', document.getElementById('platformInfo').value);
         const response = await fetch('/api/audit', { method: 'POST', body: formData });
         clearInterval(stepInterval);
@@ -116,7 +161,7 @@ function showResult(data) {
     resultCard.classList.add('show', 'success');
     resultCard.classList.remove('error');
     resultIcon.textContent = '✅';
-    resultTitle.textContent = '稽核完成';
+    resultTitle.textContent = data.message || '稽核完成';
     resultStats.style.display = 'grid';
     errorMessage.style.display = 'none';
     downloadBtn.style.display = 'inline-flex';
@@ -131,14 +176,28 @@ function showResult(data) {
     downloadHtmlBtn.style.display = 'inline-flex';
     downloadPdfBtn.href = data.pdf_download_url;
     downloadPdfBtn.style.display = 'inline-flex';
-    
+
     if (data.resolved_requirements_url) {
         downloadReqBtn.href = data.resolved_requirements_url;
         downloadReqBtn.style.display = 'inline-flex';
     } else {
         downloadReqBtn.style.display = 'none';
     }
-    
+
+    if (matrixDownloads) {
+        const urlsMap = data.resolved_requirements_urls || {};
+        const entries = Object.entries(urlsMap);
+        if (entries.length >= 2) {
+            matrixDownloads.innerHTML = entries.map(([ver, url]) =>
+                `<a class="history-item-btn" href="${encodeURI(url)}" download>📥 Python ${escapeHtml(ver)} 鎖定檔</a>`
+            ).join('');
+            matrixDownloads.style.display = 'flex';
+        } else {
+            matrixDownloads.innerHTML = '';
+            matrixDownloads.style.display = 'none';
+        }
+    }
+
     // 綁定檢視按鈕
     viewBtn.onclick = () => viewReport(data.download_url);
 }
@@ -150,10 +209,15 @@ function showError(message) {
     resultTitle.textContent = '稽核失敗';
     resultStats.style.display = 'none';
     downloadBtn.style.display = 'none';
+    downloadHtmlBtn.style.display = 'none';
     downloadPdfBtn.style.display = 'none';
+    downloadReqBtn.style.display = 'none';
+    if (matrixDownloads) matrixDownloads.style.display = 'none';
     errorMessage.style.display = 'block';
     errorMessage.textContent = message;
 }
+
+loadPythonVersions();
 
 // ===== 歷史報告 =====
 async function loadHistory() {

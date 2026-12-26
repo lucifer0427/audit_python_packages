@@ -127,3 +127,53 @@ def test_clear_cache():
         clear_cache()
         resolve_dependencies(content, python_version="3.11")
         assert mock_run.call_count == 2
+
+
+def test_resolve_dependencies_detailed_platform_and_error():
+    from app.services.dependency_resolver import resolve_dependencies_detailed
+
+    clear_cache()
+    captured = {}
+
+    def mock_ok(cmd, **kwargs):
+        captured["cmd"] = cmd
+        resolved_file = cmd[5]
+        with open(resolved_file, "w", encoding="utf-8") as f:
+            f.write("requests==2.31.0\n")
+        return MagicMock(returncode=0)
+
+    with patch("subprocess.run", side_effect=mock_ok):
+        res = resolve_dependencies_detailed(b"requests\n", python_version="3.13", platform="win_amd64")
+        assert res.success is True
+        assert "--python-platform" in captured["cmd"]
+        assert "x86_64-pc-windows-msvc" in captured["cmd"]
+
+    with patch(
+        "subprocess.run",
+        side_effect=subprocess.CalledProcessError(1, ["uv"], stderr="pkg-x only supports <3.14"),
+    ):
+        res_err = resolve_dependencies_detailed(b"pkg-x\n", python_version="3.14", platform="win_amd64")
+        assert res_err.success is False
+        assert "only supports <3.14" in (res_err.error_message or "")
+
+
+def test_get_offline_download_urls_freethreaded_abi():
+    clear_cache()
+    captured = {}
+
+    def mock_run(cmd, **kwargs):
+        captured["cmd"] = cmd
+        report_file = cmd[6]
+        with open(report_file, "w", encoding="utf-8") as f:
+            json.dump({"install": []}, f)
+        return MagicMock(returncode=0)
+
+    with patch("subprocess.run", side_effect=mock_run):
+        get_offline_download_urls(b"requests==2.31.0", python_version="3.13t", platform="manylinux_2_17_x86_64")
+
+    cmd = captured["cmd"]
+    assert cmd[cmd.index("--python-version") + 1] == "3.13"
+    assert "--implementation" in cmd
+    assert cmd[cmd.index("--implementation") + 1] == "cp"
+    assert "--abi" in cmd
+    assert cmd[cmd.index("--abi") + 1] == "cp313t"

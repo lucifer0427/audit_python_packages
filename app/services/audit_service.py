@@ -12,7 +12,14 @@ from urllib.parse import urlparse
 import anyio
 
 from app.config import settings
-from app.models.schemas import AuditReport, AuditResult, PackageInfo
+from app.models.schemas import (
+    AuditReport,
+    AuditResult,
+    PackageInfo,
+    ResolutionResult,
+    VersionDiffRow,
+    VersionMatrixRow,
+)
 from app.services import (
     parser,
     pip_audit_runner,
@@ -24,6 +31,16 @@ from app.services.translator import TranslatorService
 from app.utils.sanitizer import sanitize_for_table
 
 logger = logging.getLogger(__name__)
+
+
+def _infer_compat_status(download_filename: str, download_url: str) -> str:
+    """根據離線下載檔名/URL 標示三態相容性。"""
+    target = (download_filename or download_url).lower()
+    if target.endswith(".whl"):
+        return "✅ 完全相容"
+    if target.endswith((".tar.gz", ".zip")):
+        return "⚠️ 僅原始碼 (sdist)"
+    return "⚠️ 無對應 Wheel"
 
 
 class AuditService:
@@ -51,13 +68,7 @@ class AuditService:
         force_refresh: bool = False,
     ) -> dict:
         """
-        執行完整的稽核流程工作流
-
-        本方法定義了整個系統的核心流水線 (Pipeline)，將多個單一職責的服務組件串接起來。
-        步驟詳述：
-        1. 解析檔案 -> 2. 補足遞迴相依套件 -> 3. 獲取 PyPI 元數據 -> 4. 版本確定 ->
-        5. 查詢 OSV 漏洞庫 -> 6. 執行 pip-audit 補充掃描 -> 7. 合併去重漏洞 ->
-        8. LLM 翻譯功能摘要 -> 9. 組裝結果 -> 10. 生成多格式報告
+        執行完整的單版本稽核流程工作流
         """
 
         # 1. 解析 requirements.txt
@@ -99,6 +110,297 @@ class AuditService:
             audit_results, filename, python_version, platform, added_packages, resolved_reqs_content
         )
 
+    async def run_matrix_audit_flow(
+        self,
+        file_content: bytes,
+        filename: str,
+        python_versions: list[str],
+        platform: str = "",
+        force_refresh: bool = False,
+    ) -> dict:
+        """
+        執行多 Python 版本矩陣稽核流程：
+        階段 A: 分版本併發解析（受 Semaphore 限制）
+        階段 B: 所有版本套件聯集去重，僅呼叫一次 PyPI / OSV batch / LLM 翻譯
+        階段 C: 組裝跨版本矩陣、版本差異表與共用明細
+        階段 D: 產出含各版本鎖定檔的多格式矩陣報告
+        """
+        from app.services import dependency_resolver
+
+        if not python_versions:
+            raise ValueError("至少需要指定一個 Python 版本")
+
+        try:
+            original_packages = parser.parse_requirements(file_content)
+        except Exception as e:
+            logger.error("解析 requirements 失敗: %s", e)
+            raise ValueError(f"檔案解析失敗: {e}") from e
+
+        if not original_packages:
+            raise ValueError("未解析到任何套件")
+
+        # 階段 A: 分版本併發解析
+        resolve_sem = asyncio.Semaphore(settings.MATRIX_RESOLVE_CONCURRENCY)
+
+        async def _resolve_one_version(py_ver: str) -> tuple[str, ResolutionResult, dict[str, str]]:
+            async with resolve_sem:
+                res = await anyio.to_thread.run_sync(
+                    dependency_resolver.resolve_dependencies_detailed, file_content, py_ver, platform
+                )
+                urls: dict[str, str] = {}
+                if res.success and res.resolved_bytes:
+                    urls = await anyio.to_thread.run_sync(
+                        dependency_resolver.get_offline_download_urls, res.resolved_bytes, py_ver, platform
+                    )
+                return py_ver, res, urls
+
+        version_outputs = await asyncio.gather(*[_resolve_one_version(v) for v in python_versions])
+
+        # 階段 B: 聯集去重
+        union_pkgs_map: dict[tuple[str, str], PackageInfo] = {}
+        per_version_pkgs: dict[str, dict[str, str]] = {}
+        per_version_urls: dict[str, dict[str, str]] = {}
+        per_version_res: dict[str, ResolutionResult] = {}
+
+        for py_ver, res, urls in version_outputs:
+            per_version_res[py_ver] = res
+            per_version_urls[py_ver] = urls
+            if res.success and res.packages:
+                ver_map: dict[str, str] = {}
+                for name, version in res.packages:
+                    ver_map[name.lower()] = version
+                    key = (name.lower(), version)
+                    if key not in union_pkgs_map:
+                        union_pkgs_map[key] = PackageInfo(name=name, version=version)
+                per_version_pkgs[py_ver] = ver_map
+
+        union_packages = sorted(union_pkgs_map.values(), key=lambda p: (p.name.lower(), p.version or ""))
+
+        # 針對聯集套件僅查一次 PyPI、OSV batch 與翻譯
+        pypi_sem = asyncio.Semaphore(settings.PYPI_MAX_CONCURRENCY)
+
+        async def _fetch_union_pypi(pkg: PackageInfo):
+            async with pypi_sem:
+                return await self.pypi_client.get_package_info(pkg.name, pkg.version, None, force_refresh=force_refresh)
+
+        pypi_results = await asyncio.gather(*[_fetch_union_pypi(p) for p in union_packages], return_exceptions=True)
+        pypi_by_pair: dict[tuple[str, str], dict] = {}
+        for idx, pkg in enumerate(union_packages):
+            key = (pkg.name.lower(), pkg.version or "unknown")
+            if isinstance(pypi_results[idx], Exception):
+                logger.error("PyPI 查詢失敗 [%s==%s]: %s", pkg.name, pkg.version, pypi_results[idx])
+                pypi_by_pair[key] = {}
+            else:
+                pypi_by_pair[key] = pypi_results[idx]
+
+        # OSV batch 依套件名稱+版本聯集查詢（避免不同版本的同套件被覆蓋）
+        osv_by_pair: dict[tuple[str, str], list] = {}
+        # 分輪避免 dict key 衝突：同套件不同版本分組批次呼叫
+        osv_batches: list[dict[str, str]] = []
+        osv_batch_keys: list[dict[str, tuple[str, str]]] = []
+        for pkg in union_packages:
+            ver = pkg.version or "unknown"
+            placed = False
+            for b_dict, b_keys in zip(osv_batches, osv_batch_keys, strict=True):
+                if pkg.name.lower() not in b_keys:
+                    b_dict[pkg.name] = ver
+                    b_keys[pkg.name.lower()] = (pkg.name.lower(), ver)
+                    placed = True
+                    break
+            if not placed:
+                osv_batches.append({pkg.name: ver})
+                osv_batch_keys.append({pkg.name.lower(): (pkg.name.lower(), ver)})
+
+        for b_dict, b_keys in zip(osv_batches, osv_batch_keys, strict=True):
+            try:
+                batch_res = await self.osv_client.query_vulnerabilities_batch(b_dict, force_refresh=force_refresh)
+            except Exception as e:
+                logger.error("OSV 批次查詢失敗: %s", e)
+                batch_res = {}
+            for name, vulns in batch_res.items():
+                pair_key = b_keys.get(name.lower())
+                if pair_key:
+                    osv_by_pair[pair_key] = vulns
+
+        # pip-audit 依唯一 resolved 內容各掃描一次（已含 --no-deps --disable-pip）
+        unique_texts: dict[str, str] = {}
+        for py_ver, res in per_version_res.items():
+            if res.success and res.resolved_bytes:
+                text = res.resolved_bytes.decode("utf-8", errors="replace")
+                unique_texts[py_ver] = text
+
+        pip_audit_cache: dict[str, dict[str, list]] = {}
+        for text in set(unique_texts.values()):
+            pip_audit_cache[text] = await anyio.to_thread.run_sync(pip_audit_runner.run_pip_audit, text)
+
+        # 翻譯摘要去重（依套件名稱）
+        unique_translate_map: dict[str, str] = {}
+        for pkg in union_packages:
+            info = pypi_by_pair.get((pkg.name.lower(), pkg.version or "unknown"), {})
+            if pkg.name not in unique_translate_map:
+                unique_translate_map[pkg.name] = info.get("summary", "")
+        translate_items = [{"name": n, "summary": s} for n, s in unique_translate_map.items()]
+        translations = await self.translator.translate_summaries(translate_items) if translate_items else {}
+
+        # 階段 C: 組裝矩陣列、版本差異表與代表性明細
+        version_matrix: list[VersionMatrixRow] = []
+        resolved_reqs_by_version: dict[str, bytes] = {}
+        all_pkg_names: dict[str, str] = {}
+
+        for py_ver in python_versions:
+            res = per_version_res[py_ver]
+            if not res.success:
+                version_matrix.append(
+                    VersionMatrixRow(
+                        python_version=py_ver,
+                        success=False,
+                        error_message=res.error_message or "解析失敗",
+                    )
+                )
+                continue
+
+            urls = per_version_urls[py_ver]
+            pip_res = pip_audit_cache.get(unique_texts.get(py_ver, ""), {})
+            vuln_pkg_count = 0
+            missing_wheels: list[str] = []
+
+            for name, ver in res.packages:
+                all_pkg_names.setdefault(name.lower(), name)
+                pair_vulns = self._merge_vulnerabilities(
+                    {name: osv_by_pair.get((name.lower(), ver), [])},
+                    {name: pip_res.get(name.lower(), [])},
+                )
+                if pair_vulns.get(name.lower()):
+                    vuln_pkg_count += 1
+                pip_url = urls.get(name.lower(), "")
+                if not pip_url or not urlparse(pip_url).path.lower().endswith(".whl"):
+                    missing_wheels.append(name)
+
+            if res.resolved_bytes:
+                resolved_reqs_by_version[py_ver] = res.resolved_bytes
+
+            version_matrix.append(
+                VersionMatrixRow(
+                    python_version=py_ver,
+                    success=True,
+                    total_packages=len(res.packages),
+                    vuln_count=vuln_pkg_count,
+                    missing_wheels=missing_wheels,
+                )
+            )
+
+        # 建立版本差異表（僅顯示版本號不同或非全版本皆有的套件）
+        successful_versions = [v for v in python_versions if v in per_version_pkgs]
+        version_diffs: list[VersionDiffRow] = []
+        if len(successful_versions) >= 2:
+            for name_lower, display_name in sorted(all_pkg_names.items()):
+                ver_by_py = {py_ver: per_version_pkgs[py_ver].get(name_lower, "—") for py_ver in successful_versions}
+                if len(set(ver_by_py.values())) > 1:
+                    version_diffs.append(VersionDiffRow(name=display_name, versions=ver_by_py))
+
+        # 代表性明細清單（依每個成功版本的聯集取唯一套件，偏好最新成功版本）
+        primary_ver = successful_versions[0] if successful_versions else None
+        primary_urls = per_version_urls.get(primary_ver, {}) if primary_ver else {}
+        primary_pip_res = pip_audit_cache.get(unique_texts.get(primary_ver, ""), {}) if primary_ver else {}
+
+        audit_results: list[AuditResult] = []
+        seen_names: set[str] = set()
+        if primary_ver:
+            ordered_pairs = list(per_version_res[primary_ver].packages)
+            for pkg in union_packages:
+                if pkg.name.lower() not in {n.lower() for n, _ in ordered_pairs}:
+                    ordered_pairs.append((pkg.name, pkg.version or "unknown"))
+        else:
+            ordered_pairs = [(p.name, p.version or "unknown") for p in original_packages]
+
+        for idx, (name, ver) in enumerate(ordered_pairs, 1):
+            if name.lower() in seen_names:
+                continue
+            seen_names.add(name.lower())
+            info = pypi_by_pair.get((name.lower(), ver), {})
+            pkg_vulns_map = self._merge_vulnerabilities(
+                {name: osv_by_pair.get((name.lower(), ver), [])},
+                {name: primary_pip_res.get(name.lower(), [])},
+            )
+            pkg_vulns = pkg_vulns_map.get(name.lower(), [])
+            snyk_url = f"{settings.SNYK_BASE_URL}/{name}"
+            snyk_status = f"{len(pkg_vulns)} 個漏洞" if pkg_vulns else "Pass"
+
+            pip_url = primary_urls.get(name.lower())
+            if pip_url:
+                download_url = pip_url
+                parsed_name = Path(urlparse(pip_url).path).name
+                download_filename = parsed_name if parsed_name.endswith((".whl", ".tar.gz", ".zip")) else ""
+            else:
+                download_url = info.get("download_url", "")
+                download_filename = info.get("download_filename", "")
+
+            audit_results.append(
+                AuditResult(
+                    index=idx,
+                    name=name,
+                    version=ver,
+                    summary_en=info.get("summary", ""),
+                    summary_zh=sanitize_for_table(translations.get(name, "Python 套件。")),
+                    license_type=info.get("license", "N/A"),
+                    source_repo=info.get("source_repo"),
+                    vulnerabilities=pkg_vulns,
+                    snyk_url=snyk_url,
+                    snyk_status=snyk_status,
+                    download_url=download_url,
+                    download_filename=download_filename,
+                    compat_status=_infer_compat_status(download_filename, download_url),
+                )
+            )
+
+        vuln_count = sum(1 for r in audit_results if r.vulnerabilities)
+        original_names = {pkg.name.lower() for pkg in original_packages}
+        added_packages = [r.name for r in audit_results if r.name.lower() not in original_names]
+
+        report = AuditReport(
+            report_date=datetime.now().isoformat(timespec="seconds"),
+            source_file=filename,
+            total_packages=len(audit_results),
+            vuln_count=vuln_count,
+            python_version=", ".join(python_versions),
+            python_versions=python_versions,
+            platform=platform,
+            packages=audit_results,
+            added_packages=added_packages,
+            version_matrix=version_matrix,
+            version_diffs=version_diffs,
+        )
+
+        # 階段 D: 產出報告與各版本鎖定檔
+        md_path, html_path, pdf_path, resolved_path = await anyio.to_thread.run_sync(
+            report_generator.generate_report,
+            report,
+            resolved_reqs_by_version.get(primary_ver) if primary_ver else None,
+            resolved_reqs_by_version,
+        )
+
+        resolved_urls_map = {
+            row.python_version: f"/api/reports/{row.resolved_filename}"
+            for row in report.version_matrix
+            if row.resolved_filename
+        }
+
+        logger.info("多版本矩陣稽核完成: %s (versions=%s)", filename, python_versions)
+
+        return {
+            "message": "多版本矩陣稽核完成",
+            "total_packages": len(audit_results),
+            "vuln_packages": vuln_count,
+            "python_versions": python_versions,
+            "version_matrix": [row.model_dump() for row in report.version_matrix],
+            "report_file": md_path.name,
+            "download_url": f"/api/reports/{md_path.name}",
+            "html_download_url": f"/api/reports/{html_path.name}",
+            "pdf_download_url": f"/api/reports/{pdf_path.name}",
+            "resolved_requirements_url": f"/api/reports/{resolved_path.name}" if resolved_path else None,
+            "resolved_requirements_urls": resolved_urls_map,
+        }
+
     async def _resolve_dependencies(
         self, file_content: bytes, python_version: str, platform: str, original_packages: list
     ) -> tuple[bytes | None, list, list, dict]:
@@ -107,7 +409,7 @@ class AuditService:
         resolved_reqs_content: bytes | None = None
         resolved_pkgs_list: list = []
         _resolved = await anyio.to_thread.run_sync(
-            dependency_resolver.resolve_dependencies, file_content, python_version
+            dependency_resolver.resolve_dependencies, file_content, python_version, platform
         )
         resolved_reqs_content, resolved_pkgs_list = _resolved
 
@@ -220,6 +522,7 @@ class AuditService:
                     snyk_status=snyk_status,
                     download_url=download_url,
                     download_filename=download_filename,
+                    compat_status=_infer_compat_status(download_filename, download_url),
                 )
             )
         return audit_results

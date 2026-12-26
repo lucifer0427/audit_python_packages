@@ -158,3 +158,81 @@ def test_merge_vulnerabilities():
     assert len(merged["pkg1"]) == 2
     assert len(merged["pkg2"]) == 1
     assert {v.vuln_id for v in merged["pkg1"]} == {"V1", "V2"}
+
+
+@pytest.mark.asyncio
+async def test_run_matrix_audit_flow(audit_service, mock_osv_client, mock_pypi_client, mock_translator):
+    from app.models.schemas import ResolutionResult
+
+    def mock_resolve_detailed(content, py_ver, platform=""):
+        if py_ver == "3.10":
+            return ResolutionResult(
+                python_version="3.10",
+                success=True,
+                packages=[("requests", "2.31.0"), ("tomli", "2.0.1")],
+                resolved_bytes=b"requests==2.31.0\ntomli==2.0.1",
+            )
+        if py_ver == "3.12":
+            return ResolutionResult(
+                python_version="3.12",
+                success=True,
+                packages=[("requests", "2.31.0")],
+                resolved_bytes=b"requests==2.31.0",
+            )
+        return ResolutionResult(
+            python_version=py_ver,
+            success=False,
+            resolved_bytes=content,
+            error_message="pkg requires <3.15",
+        )
+
+    def mock_urls(content, py_ver, platform=""):
+        if py_ver == "3.10":
+            return {
+                "requests": "https://files.pythonhosted.org/requests-2.31.0-py3-none-any.whl",
+                "tomli": "https://files.pythonhosted.org/tomli-2.0.1.tar.gz",
+            }
+        return {"requests": "https://files.pythonhosted.org/requests-2.31.0-py3-none-any.whl"}
+
+    def fake_gen_report(report, resolved_reqs=None, resolved_reqs_by_version=None):
+        for row in report.version_matrix:
+            if row.success:
+                row.resolved_filename = f"resolved_py{row.python_version.replace('.', '')}_test.txt"
+        md_mock = MagicMock()
+        md_mock.name = "matrix.md"
+        html_mock = MagicMock()
+        html_mock.name = "matrix.html"
+        pdf_mock = MagicMock()
+        pdf_mock.name = "matrix.pdf"
+        res_mock = MagicMock()
+        res_mock.name = "resolved.txt"
+        return md_mock, html_mock, pdf_mock, res_mock
+
+    with (
+        patch("app.services.parser.parse_requirements", return_value=[PackageInfo(name="requests", version="2.31.0")]),
+        patch("app.services.dependency_resolver.resolve_dependencies_detailed", side_effect=mock_resolve_detailed),
+        patch("app.services.dependency_resolver.get_offline_download_urls", side_effect=mock_urls),
+        patch("app.services.pip_audit_runner.run_pip_audit", return_value={}),
+        patch("app.services.report_generator.generate_report", side_effect=fake_gen_report) as mock_gen,
+    ):
+        result = await audit_service.run_matrix_audit_flow(
+            b"requests==2.31.0", "reqs.txt", ["3.10", "3.12", "3.15"], platform="win_amd64"
+        )
+
+    assert result["message"] == "多版本矩陣稽核完成"
+    assert len(result["version_matrix"]) == 3
+    assert result["version_matrix"][0]["missing_wheels"] == ["tomli"]
+    assert result["version_matrix"][2]["success"] is False
+    assert "requires <3.15" in result["version_matrix"][2]["error_message"]
+    assert "3.10" in result["resolved_requirements_urls"]
+    assert "3.12" in result["resolved_requirements_urls"]
+
+    # Union deduplication: requests==2.31.0 + tomli==2.0.1 queried only ONCE each
+    assert mock_pypi_client.get_package_info.await_count == 2
+    assert mock_osv_client.query_vulnerabilities_batch.await_count == 1
+    assert mock_translator.translate_summaries.await_count == 1
+
+    # Diff table includes tomli (missing in 3.12), excludes identical requests
+    report = mock_gen.call_args[0][0]
+    assert [d.name for d in report.version_diffs] == ["tomli"]
+    assert report.version_diffs[0].versions == {"3.10": "2.0.1", "3.12": "—"}

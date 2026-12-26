@@ -169,3 +169,19 @@ def test_extract_download_url():
     url, filename = client._extract_download_url(data_mixed, "1.0.0", "pkg", "3.12", target_platform="win_amd64")
     assert filename == "pkg-1.0.0-py3-none-any.whl"
     assert url == "http://univ"
+
+    # Test abi3 wheel matches newer CPython versions, but excludes older and free-threaded versions
+    data_abi3 = {
+        "urls": [
+            {"filename": "crypto-42.0.0-cp39-abi3-win_amd64.whl", "url": "http://abi3"},
+            {"filename": "crypto-42.0.0.tar.gz", "url": "http://sdist"},
+        ]
+    }
+    url, filename = client._extract_download_url(data_abi3, "42.0.0", "crypto", "3.14", target_platform="win_amd64")
+    assert filename == "crypto-42.0.0-cp39-abi3-win_amd64.whl"
+    assert url == "http://abi3"
+
+    # abi3 should NOT be treated as exact match for 3.13t free-threaded builds
+    assert client._is_abi3_compatible(["cp39"], ["abi3"], "3.13t") is False
+    assert client._is_abi3_compatible(["cp39"], ["abi3"], "3.8") is False
+    assert client._is_abi3_compatible(["cp39"], ["abi3"], "3.14") is True

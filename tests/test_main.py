@@ -37,6 +37,7 @@ def test_lifespan(tmp_path):
                 assert hasattr(mock_app.state, "http_client")
                 assert hasattr(mock_app.state, "osv_cache")
                 assert hasattr(mock_app.state, "pypi_cache")
+                assert hasattr(mock_app.state, "meta_cache")
 
         asyncio.run(run_lifespan())
 
