@@ -357,3 +357,79 @@ def test_get_python_versions_endpoint():
         response = client.get("/api/meta/python-versions")
         assert response.status_code == 200
         assert response.json()["versions"] == [{"version": "3.12"}]
+
+
+def test_async_audit_job_and_sse_completed(tmp_path):
+    from app.services.job_manager import JobManager
+
+    f = tmp_path / "reqs.txt"
+    f.write_bytes(b"requests==2.31.0")
+
+    mock_result = {"message": "稽核完成", "total_packages": 1, "vuln_packages": 0}
+
+    async def fake_flow(content, filename, py_ver, platform, force_refresh=False, progress_cb=None):
+        if progress_cb:
+            await progress_cb(50, "掃描中")
+        return mock_result
+
+    with patch("app.routers.audit.AuditService") as MockAuditService:
+        mock_instance = MockAuditService.return_value
+        mock_instance.run_audit_flow = AsyncMock(side_effect=fake_flow)
+        app.state.http_client = MagicMock()
+        app.state.job_manager = JobManager()
+
+        with open(f, "rb") as file:
+            create_resp = client.post(
+                "/api/audit/jobs",
+                files={"file": ("reqs.txt", file)},
+                data={"python_version": "3.12", "platform": "win_amd64"},
+            )
+
+        assert create_resp.status_code == 202
+        payload = create_resp.json()
+        job_id = payload["job_id"]
+        assert payload["status"] == "pending"
+
+        # SSE stream returns completed event containing final result
+        sse_resp = client.get(f"/api/audit/jobs/{job_id}/events")
+        assert sse_resp.status_code == 200
+        assert "text/event-stream" in sse_resp.headers["content-type"]
+        assert '"status": "completed"' in sse_resp.text
+        assert '"total_packages": 1' in sse_resp.text
+
+        # Status polling returns completed job snapshot
+        status_resp = client.get(f"/api/audit/jobs/{job_id}")
+        assert status_resp.status_code == 200
+        assert status_resp.json()["status"] == "completed"
+        assert status_resp.json()["result"] == mock_result
+
+
+def test_async_audit_job_not_found():
+    from app.services.job_manager import JobManager
+
+    app.state.job_manager = JobManager()
+    assert client.get("/api/audit/jobs/missing").status_code == 404
+    assert client.get("/api/audit/jobs/missing/events").status_code == 404
+
+
+def test_async_audit_job_failure(tmp_path):
+    from app.services.job_manager import JobManager
+
+    f = tmp_path / "reqs.txt"
+    f.write_bytes(b"bad")
+
+    with patch("app.routers.audit.AuditService") as MockAuditService:
+        mock_instance = MockAuditService.return_value
+        mock_instance.run_audit_flow = AsyncMock(side_effect=ValueError("檔案解析失敗"))
+        app.state.http_client = MagicMock()
+        app.state.job_manager = JobManager()
+
+        with open(f, "rb") as file:
+            create_resp = client.post("/api/audit/jobs", files={"file": ("reqs.txt", file)})
+
+        assert create_resp.status_code == 202
+        job_id = create_resp.json()["job_id"]
+        sse_resp = client.get(f"/api/audit/jobs/{job_id}/events")
+        assert sse_resp.status_code == 200
+        assert '"status": "failed"' in sse_resp.text
+        assert "檔案解析失敗" in sse_resp.text

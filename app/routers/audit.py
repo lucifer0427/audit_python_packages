@@ -3,16 +3,19 @@
 列出報告、下載報告以及清理歷史紀錄。
 """
 
+import asyncio
+import json
 import logging
 import platform as std_platform
 import secrets
 from datetime import datetime
 
 from fastapi import APIRouter, Form, Header, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 
 from app.config import settings
 from app.services.audit_service import AuditService
+from app.services.job_manager import JobManager
 from app.services.llm_client import create_llm_client
 from app.services.osv_client import OSVClient
 from app.services.pypi_client import PyPIClient
@@ -23,6 +26,56 @@ logger = logging.getLogger(__name__)
 
 # 定義 API 路由前綴為 /api，並將此路由歸類在 "audit" 標籤下
 router = APIRouter(prefix="/api", tags=["audit"])
+
+
+async def _validate_upload_and_params(
+    file: UploadFile,
+    python_version: str,
+    python_versions: str,
+    platform_var: str,
+) -> tuple[bytes, str, list[str], str]:
+    if not file.filename:
+        raise HTTPException(status_code=400, detail="未提供檔案")
+
+    try:
+        parsed_versions = parse_python_versions(python_version=python_version, python_versions=python_versions)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+
+    max_file_size = 1 * 1024 * 1024  # 1MB
+    content = await file.read(max_file_size + 1)
+    if len(content) > max_file_size:
+        raise HTTPException(status_code=413, detail="檔案過大，上限為 1MB")
+    if not content:
+        raise HTTPException(status_code=400, detail="檔案內容為空")
+
+    resolved_platform = platform_var or f"manylinux_2_17_{std_platform.machine()}"
+    return content, file.filename, parsed_versions, resolved_platform
+
+
+def _build_audit_service(request: Request) -> AuditService:
+    """根據 AGENTS.md，每次請求在 router 層實例化 Service，僅沿用 app.state 的連線/快取。"""
+    http_client = request.app.state.http_client
+    osv_cache = getattr(request.app.state, "osv_cache", None)
+    pypi_cache = getattr(request.app.state, "pypi_cache", None)
+
+    osv_client_inst = OSVClient(http_client, cache=osv_cache)
+    pypi_client_inst = PyPIClient(http_client, cache=pypi_cache)
+    llm_client_inst = create_llm_client(
+        settings.TRANSLATION_MODE,
+        api_key=settings.GEMINI_API_KEY if settings.TRANSLATION_MODE == "gemini" else settings.OPENAI_API_KEY,
+        model=settings.GEMINI_MODEL if settings.TRANSLATION_MODE == "gemini" else settings.OPENAI_MODEL,
+    )
+    translator_inst = TranslatorService(llm_client_inst)
+    return AuditService(osv_client=osv_client_inst, pypi_client=pypi_client_inst, translator=translator_inst)
+
+
+def _get_job_manager(request: Request) -> JobManager:
+    manager = getattr(request.app.state, "job_manager", None)
+    if manager is None:
+        manager = JobManager()
+        request.app.state.job_manager = manager
+    return manager
 
 
 @router.get("/meta/python-versions")
@@ -44,62 +97,31 @@ async def run_audit(
     force_refresh: bool = Form(default=False),
 ):
     """
-    上傳 requirements.txt 執行資安稽核（支援單版本或多版本矩陣）
+    上傳 requirements.txt 執行同步資安稽核（支援單版本或多版本矩陣，向下相容）。
     """
-    if not file.filename:
-        raise HTTPException(status_code=400, detail="未提供檔案")
-
-    try:
-        parsed_versions = parse_python_versions(python_version=python_version, python_versions=python_versions)
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
-
-    MAX_FILE_SIZE = 1 * 1024 * 1024  # 1MB
-    content = await file.read(MAX_FILE_SIZE + 1)
-    if len(content) > MAX_FILE_SIZE:
-        raise HTTPException(status_code=413, detail="檔案過大，上限為 1MB")
-    if not content:
-        raise HTTPException(status_code=400, detail="檔案內容為空")
-
-    if not platform_var:
-        platform_var = f"manylinux_2_17_{std_platform.machine()}"
+    content, filename, parsed_versions, resolved_platform = await _validate_upload_and_params(
+        file, python_version, python_versions, platform_var
+    )
 
     logger.info(
-        "收到稽核請求: %s (%d bytes, versions=%s, platform=%s, force_refresh=%s)",
-        file.filename,
+        "收到同步稽核請求: %s (%d bytes, versions=%s, platform=%s, force_refresh=%s)",
+        filename,
         len(content),
         parsed_versions or ["default"],
-        platform_var,
+        resolved_platform,
         force_refresh,
     )
 
     try:
-        http_client = request.app.state.http_client
-        osv_cache = getattr(request.app.state, "osv_cache", None)
-        pypi_cache = getattr(request.app.state, "pypi_cache", None)
-
-        # 根據 AGENTS.md 規範，Service 在 router 層每次請求實例化，不掛在 app.state
-        osv_client_inst = OSVClient(http_client, cache=osv_cache)
-        pypi_client_inst = PyPIClient(http_client, cache=pypi_cache)
-
-        llm_client_inst = create_llm_client(
-            settings.TRANSLATION_MODE,
-            api_key=settings.GEMINI_API_KEY if settings.TRANSLATION_MODE == "gemini" else settings.OPENAI_API_KEY,
-            model=settings.GEMINI_MODEL if settings.TRANSLATION_MODE == "gemini" else settings.OPENAI_MODEL,
-        )
-        translator_inst = TranslatorService(llm_client_inst)
-        audit_service = AuditService(
-            osv_client=osv_client_inst, pypi_client=pypi_client_inst, translator=translator_inst
-        )
-
+        audit_service = _build_audit_service(request)
         if len(parsed_versions) >= 2:
             result = await audit_service.run_matrix_audit_flow(
-                content, file.filename, parsed_versions, platform_var, force_refresh=force_refresh
+                content, filename, parsed_versions, resolved_platform, force_refresh=force_refresh
             )
         else:
             single_ver = parsed_versions[0] if parsed_versions else ""
             result = await audit_service.run_audit_flow(
-                content, file.filename, single_ver, platform_var, force_refresh=force_refresh
+                content, filename, single_ver, resolved_platform, force_refresh=force_refresh
             )
         return JSONResponse(content=result)
     except ValueError as e:
@@ -107,6 +129,117 @@ async def run_audit(
     except Exception as e:
         logger.exception("稽核過程發生未預期錯誤: %s", e)
         raise HTTPException(status_code=500, detail="伺服器內部錯誤") from e
+
+
+@router.post("/audit/jobs", status_code=202)
+async def create_audit_job(
+    request: Request,
+    file: UploadFile,
+    python_version: str = Form(default=""),
+    python_versions: str = Form(default=""),
+    platform_var: str = Form(default="", alias="platform"),
+    force_refresh: bool = Form(default=False),
+):
+    """
+    建立非同步背景稽核任務，立即回傳 job_id 與 SSE 事件端點 URL。
+    """
+    content, filename, parsed_versions, resolved_platform = await _validate_upload_and_params(
+        file, python_version, python_versions, platform_var
+    )
+    job_manager = _get_job_manager(request)
+    audit_service = _build_audit_service(request)
+    job = await job_manager.create_job()
+
+    logger.info(
+        "建立背景稽核任務: job_id=%s, file=%s (%d bytes, versions=%s, platform=%s)",
+        job.job_id,
+        filename,
+        len(content),
+        parsed_versions or ["default"],
+        resolved_platform,
+    )
+
+    async def _progress(percent: int, message: str) -> None:
+        await job_manager.update_progress(job.job_id, percent, message)
+
+    async def _runner() -> None:
+        try:
+            await job_manager.update_progress(job.job_id, 2, "🚀 背景稽核任務已啟動...")
+            if len(parsed_versions) >= 2:
+                result = await audit_service.run_matrix_audit_flow(
+                    content,
+                    filename,
+                    parsed_versions,
+                    resolved_platform,
+                    force_refresh=force_refresh,
+                    progress_cb=_progress,
+                )
+            else:
+                single_ver = parsed_versions[0] if parsed_versions else ""
+                result = await audit_service.run_audit_flow(
+                    content,
+                    filename,
+                    single_ver,
+                    resolved_platform,
+                    force_refresh=force_refresh,
+                    progress_cb=_progress,
+                )
+            await job_manager.complete_job(job.job_id, result)
+        except ValueError as e:
+            await job_manager.fail_job(job.job_id, str(e))
+        except asyncio.CancelledError:
+            await job_manager.fail_job(job.job_id, "任務已取消")
+            raise
+        except Exception as e:
+            logger.exception("背景稽核任務失敗 [job_id=%s]: %s", job.job_id, e)
+            await job_manager.fail_job(job.job_id, "伺服器內部錯誤")
+
+    task = asyncio.create_task(_runner())
+    job_manager.register_task(job.job_id, task)
+
+    return {
+        "job_id": job.job_id,
+        "status": job.status,
+        "status_url": f"/api/audit/jobs/{job.job_id}",
+        "events_url": f"/api/audit/jobs/{job.job_id}/events",
+    }
+
+
+@router.get("/audit/jobs/{job_id}")
+async def get_audit_job_status(request: Request, job_id: str):
+    """查詢背景稽核任務目前狀態（輪詢 fallback 用）。"""
+    job_manager = _get_job_manager(request)
+    job = job_manager.get_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="找不到指定的稽核任務")
+    return job.snapshot()
+
+
+@router.get("/audit/jobs/{job_id}/events")
+async def stream_audit_job_events(request: Request, job_id: str):
+    """透過 Server-Sent Events (SSE) 串流背景稽核任務即時進度。"""
+    job_manager = _get_job_manager(request)
+    if job_manager.get_job(job_id) is None:
+        raise HTTPException(status_code=404, detail="找不到指定的稽核任務")
+
+    async def _event_stream():
+        async for event in job_manager.subscribe(job_id):
+            if await request.is_disconnected():
+                break
+            if event is None:
+                yield ": keepalive\n\n"
+            else:
+                yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+
+    return StreamingResponse(
+        _event_stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @router.get("/reports")

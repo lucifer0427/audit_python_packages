@@ -62,11 +62,21 @@ async def test_run_audit_flow_success(audit_service, mock_osv_client, mock_pypi_
             MagicMock(name="res"),
         )
 
-        result = await audit_service.run_audit_flow(b"test-pkg==1.0.0", "requirements.txt", force_refresh=True)
+        events: list[tuple[int, str]] = []
+
+        async def on_progress(pct: int, msg: str) -> None:
+            events.append((pct, msg))
+
+        result = await audit_service.run_audit_flow(
+            b"test-pkg==1.0.0", "requirements.txt", force_refresh=True, progress_cb=on_progress
+        )
 
         assert result["message"] == "稽核完成"
         assert result["total_packages"] == 1
         assert "report_file" in result
+        assert [p for p, _ in events] == sorted(p for p, _ in events)
+        assert events[0][0] == 5
+        assert events[-1][0] == 90
         mock_osv_client.query_vulnerabilities_batch.assert_awaited_once_with({"test-pkg": "1.0.0"}, force_refresh=True)
         args, _ = mock_gen_report.call_args
         assert args[0].packages[0].download_filename == "test_pkg-1.0.0-py3-none-any.whl"

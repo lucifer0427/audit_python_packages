@@ -18,6 +18,7 @@ from fastapi.staticfiles import StaticFiles
 from app import __version__
 from app.config import settings
 from app.routers import audit
+from app.services.job_manager import JobManager
 from app.utils.ratelimit import InMemoryRateLimiter, RateLimitMiddleware
 
 # 設定全域日誌格式，包含時間戳記、日誌層級、模組名稱與訊息
@@ -46,13 +47,15 @@ async def lifespan(app: FastAPI):
     cache_dir = settings.REPORTS_DIR / ".cache"
     cache_dir.mkdir(parents=True, exist_ok=True)
 
-    # 初始化共用 diskcache 連線並掛載於 app.state（Service 層仍於每次請求在 router 實例化）
+    # 初始化共用 diskcache 連線與背景任務管理器（Service 層仍於每次請求實例化）
     osv_cache = await anyio.to_thread.run_sync(lambda: diskcache.Cache(cache_dir / "osv", disk=diskcache.JSONDisk))
     pypi_cache = await anyio.to_thread.run_sync(lambda: diskcache.Cache(cache_dir / "pypi", disk=diskcache.JSONDisk))
     meta_cache = await anyio.to_thread.run_sync(lambda: diskcache.Cache(cache_dir / "meta", disk=diskcache.JSONDisk))
+    job_manager = JobManager()
     app.state.osv_cache = osv_cache
     app.state.pypi_cache = pypi_cache
     app.state.meta_cache = meta_cache
+    app.state.job_manager = job_manager
 
     # 建立一個全域共用的 AsyncClient 實例並掛載到 app.state
     # 這樣可以實現連線池 (Connection Pooling)，大幅減少建立 TCP/TLS 連線的開銷
@@ -68,6 +71,7 @@ async def lifespan(app: FastAPI):
         yield  # 伺服器進入運行狀態，在此處等待停止訊號
     finally:
         # --- 關閉階段 (Shutdown) ---
+        await job_manager.cancel_all()
         await app.state.http_client.aclose()
         await anyio.to_thread.run_sync(osv_cache.close)
         await anyio.to_thread.run_sync(pypi_cache.close)
