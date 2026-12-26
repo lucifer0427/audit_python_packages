@@ -7,7 +7,30 @@ import json
 import logging
 from abc import ABC, abstractmethod
 
+from app.config import settings
+
 logger = logging.getLogger(__name__)
+
+
+def _validate_translation_dict(parsed: object) -> dict[str, str]:
+    """確保 LLM 回傳 JSON 為 dict[str, str]，過濾非法型別以免後續合併崩潰。"""
+    if not isinstance(parsed, dict):
+        logger.warning("LLM 回傳非物件格式 JSON (%s)，忽略本次結果", type(parsed).__name__)
+        return {}
+    return {k: v for k, v in parsed.items() if isinstance(k, str) and isinstance(v, str)}
+
+
+def _strip_markdown_fence(text: str) -> str:
+    """安全移除 Markdown code fence（相容單行與多行格式）。"""
+    stripped = text.strip()
+    if not stripped.startswith("```"):
+        return stripped
+    # 去掉開頭 ``` 或 ```json
+    stripped = stripped.split("\n", 1)[1] if "\n" in stripped else stripped.removeprefix("```json").removeprefix("```")
+    if "```" in stripped:
+        stripped = stripped.rsplit("```", 1)[0]
+    return stripped.strip()
+
 
 # 設定 LLM 的系統指令 (System Prompt)
 # 透過明確的規則約束 AI 回傳格式，確保結果能被程式解析為 JSON
@@ -42,19 +65,16 @@ class LLMClient(ABC):
 class OpenAIClient(LLMClient):
     """OpenAI GPT 實作客戶端"""
 
-    def __init__(self, api_key: str, model: str = "gpt-4o-mini"):
+    def __init__(self, api_key: str, model: str = "gpt-4o-mini", timeout: int | None = None):
         from openai import AsyncOpenAI
 
-        # 使用非同步客戶端 (AsyncOpenAI) 以避免阻塞 FastAPI 的事件迴圈 (Event Loop)
-        self.client = AsyncOpenAI(api_key=api_key)
+        self.client = AsyncOpenAI(api_key=api_key, timeout=timeout or settings.REQUEST_TIMEOUT)
         self.model = model
 
     async def translate_summaries(self, items: list[dict]) -> dict[str, str]:
         if not items:
             return {}
 
-        # 批次處理 (Batching)：將多個套件摘要組合成單一提示詞 (Prompt) 發送給 LLM
-        # 這能大幅降低 API 請求次數，減少網路延遲並降低 Token 成本
         user_content = "\n".join(f"- {item['name']}: {item['summary']}" for item in items)
 
         try:
@@ -64,14 +84,13 @@ class OpenAIClient(LLMClient):
                     {"role": "system", "content": SYSTEM_PROMPT},
                     {"role": "user", "content": user_content},
                 ],
-                temperature=0.3,  # 設定低隨機性，確保翻譯結果穩定、專業且一致
-                response_format={"type": "json_object"},  # 強制要求 API 回傳合法 JSON 格式，方便後續直接解析
+                temperature=0.3,
+                response_format={"type": "json_object"},
             )
-            content = response.choices[0].message.content
+            content = response.choices[0].message.content or ""
             try:
-                return json.loads(content)
+                return _validate_translation_dict(json.loads(content))
             except json.JSONDecodeError as e:
-                # 捕捉 AI 回傳非合法 JSON 的極少數情況
                 logger.error("OpenAI 回傳非法 JSON: %s, 原始內容: %s", e, content)
                 return {}
         except Exception as e:
@@ -82,10 +101,15 @@ class OpenAIClient(LLMClient):
 class GeminiClient(LLMClient):
     """Google Gemini 實作客戶端"""
 
-    def __init__(self, api_key: str, model: str = "gemini-2.0-flash"):
+    def __init__(self, api_key: str, model: str = "gemini-2.0-flash", timeout: int | None = None):
         from google import genai
+        from google.genai import types
 
-        self.client = genai.Client(api_key=api_key)
+        effective_timeout_ms = int((timeout or settings.REQUEST_TIMEOUT) * 1000)
+        self.client = genai.Client(
+            api_key=api_key,
+            http_options=types.HttpOptions(timeout=effective_timeout_ms),
+        )
         self.model = model
 
     async def translate_summaries(self, items: list[dict]) -> dict[str, str]:
@@ -94,28 +118,18 @@ class GeminiClient(LLMClient):
 
         from google.genai import types
 
-        # 同樣採用批次處理方式，減少 API 往返次數
         user_content = "\n".join(f"- {item['name']}: {item['summary']}" for item in items)
         prompt = f"{SYSTEM_PROMPT}\n\n{user_content}"
 
         try:
-            # 使用 google-genai 的 aio 模組進行非同步呼叫，避免阻塞主線程
             response = await self.client.aio.models.generate_content(
                 model=self.model,
-                config=types.GenerateContentConfig(
-                    response_mime_type="application/json"  # 告知 API 僅需回傳 JSON 內容
-                ),
+                config=types.GenerateContentConfig(response_mime_type="application/json"),
                 contents=prompt,
             )
-            text = response.text.strip()
-
-            # 處理 Gemini 可能將 JSON 包在 Markdown 程式碼塊 (```json ... ```) 中的情況
-            if text.startswith("```"):
-                text = text.split("\n", 1)[1]
-                text = text.rsplit("```", 1)[0].strip()
-
+            text = _strip_markdown_fence(response.text or "")
             try:
-                return json.loads(text)
+                return _validate_translation_dict(json.loads(text))
             except json.JSONDecodeError as e:
                 logger.error("Gemini 回傳非法 JSON: %s, 原始內容: %s", e, text)
                 return {}

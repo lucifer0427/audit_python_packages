@@ -106,3 +106,22 @@ async def test_client_empty_items():
 
     gemini_client = GeminiClient("fake-key")
     assert await gemini_client.translate_summaries([]) == {}
+
+
+@pytest.mark.asyncio
+async def test_llm_json_schema_validation_and_single_line_fence():
+    openai_client = OpenAIClient("fake-key")
+    mock_resp = MagicMock()
+    mock_resp.choices = [MagicMock()]
+    mock_resp.choices[0].message.content = '["not", "a", "dict"]'
+    openai_client.client.chat.completions.create = AsyncMock(return_value=mock_resp)
+    assert await openai_client.translate_summaries([{"name": "pkg1", "summary": "s"}]) == {}
+
+    mock_resp.choices[0].message.content = '{"pkg1": "OK", "pkg2": 123}'
+    assert await openai_client.translate_summaries([{"name": "pkg1", "summary": "s"}]) == {"pkg1": "OK"}
+
+    gemini_client = GeminiClient("fake-key")
+    gem_resp = MagicMock()
+    gem_resp.text = '```json{"pkg1": "單行成功"}```'
+    gemini_client.client.aio.models.generate_content = AsyncMock(return_value=gem_resp)
+    assert await gemini_client.translate_summaries([{"name": "pkg1", "summary": "s"}]) == {"pkg1": "單行成功"}

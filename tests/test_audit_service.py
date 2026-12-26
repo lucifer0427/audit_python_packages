@@ -246,3 +246,6 @@ async def test_run_matrix_audit_flow(audit_service, mock_osv_client, mock_pypi_c
     report = mock_gen.call_args[0][0]
     assert [d.name for d in report.version_diffs] == ["tomli"]
     assert report.version_diffs[0].versions == {"3.10": "2.0.1", "3.12": "—"}
+    # Primary version should be the newest stable version (3.12), not the first input (3.10)
+    primary_reqs = mock_gen.call_args[0][1]
+    assert primary_reqs == b"requests==2.31.0"

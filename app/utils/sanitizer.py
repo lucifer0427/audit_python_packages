@@ -18,15 +18,14 @@ def escape_html(text: str | None) -> str:
 def sanitize_for_table(text: str | None) -> str:
     """清洗文字使其適合放入 Markdown 表格欄位
 
-    Markdown 表格使用 `|` 作為欄位分隔符，若內容包含該符號將導致表格排版崩潰。
-    本函數執行以下轉換：
-    - 將換行符 \n $\to$ <br> (讓 HTML/PDF 報告能正確顯示換行)
-    - 將表格衝突符號 | $\to$ /
+    Markdown 表格使用 `|` 作為欄位分隔符，且 Jinja2 啟用 `autoescape=True`：
+    - 將換行符轉為空白（避免輸出 `<br>` 被逃逸成字面 `&lt;br&gt;`）
+    - 將表格衝突符號 | 轉為 /
     - 壓縮多餘的連續空白為單一空格
     """
     if not text:
         return ""
-    result = text.replace("\n", "<br>").replace("\r", "")
+    result = text.replace("\n", " ").replace("\r", "")
     result = result.replace("|", "/")
     result = re.sub(r"\s+", " ", result).strip()
     return result

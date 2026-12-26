@@ -213,19 +213,25 @@ class TranslatorService:
 
         # 第二層：若仍有未翻譯套件且 LLM 客戶端已可用，嘗試呼叫 AI 進行批次翻譯
         if pending_items and self.llm_client:
-            # 分片處理 (Chunking)：將大清單切分為多個小塊，避免單次請求過大被 API 拒絕
             chunks = [pending_items[i : i + self.CHUNK_SIZE] for i in range(0, len(pending_items), self.CHUNK_SIZE)]
+            semaphore = asyncio.Semaphore(3)
 
-            # 平行發送請求：利用 asyncio.gather 同時呼叫多個翻譯分片，最大化利用 API 吞吐量
-            tasks = [self._try_llm_translate(chunk) for chunk in chunks]
-            chunk_results = await asyncio.gather(*tasks)
+            async def _run_chunk(chunk: list[dict]) -> dict[str, str]:
+                async with semaphore:
+                    return await self._try_llm_translate(chunk)
 
-            # 合併所有分片的翻譯結果至結果字典中
+            chunk_results = await asyncio.gather(*[_run_chunk(chunk) for chunk in chunks])
+
+            # 以小寫鍵名對齊回傳結果，避免 LLM 改變大小寫導致誤觸 fallback
+            canonical_names = {item["name"].lower(): item["name"] for item in pending_items}
             for res in chunk_results:
-                if res:
-                    results.update(res)
+                if isinstance(res, dict):
+                    for key, val in res.items():
+                        if isinstance(key, str) and isinstance(val, str):
+                            canonical = canonical_names.get(key.lower())
+                            if canonical:
+                                results[canonical] = val
 
-            # 更新待處理清單，移除已成功翻譯的項目
             pending_items = [item for item in pending_items if item["name"] not in results]
 
         # 第三層：最後兜底，使用基於規則的詞彙替換算法，確保每個套件至少有基礎的中文描述

@@ -46,7 +46,7 @@ def parse_requirements(content: bytes | str) -> list[PackageInfo]:
     if isinstance(content, bytes):
         # 針對 bytes 內容，優先偵測 BOM 以決定正確的解碼方式 (UTF-8 / UTF-16)
         encoding = detect_encoding(content)
-        text = content.decode(encoding)
+        text = content.decode(encoding, errors="replace")
         if text.startswith("\ufeff"):
             text = text[1:]
     else:
@@ -60,9 +60,8 @@ def parse_requirements(content: bytes | str) -> list[PackageInfo]:
         if not line or line.startswith("#") or line.startswith("-"):
             continue
 
-        # 2. 移除行內註解：將 "requests==2.31.0 # a great lib" 轉換為 "requests==2.31.0"
-        if " #" in line:
-            line = line[: line.index(" #")].strip()
+        # 2. 移除行內註解（支援空白或 Tab 前綴，如 "requests==2.31.0\t# comment"）
+        line = re.sub(r"\s+#.*$", "", line).strip()
 
         # 3. 移除環境標記：將 "requests==2.31.0; python_version < '3.12'" 轉換為 "requests==2.31.0"
         # 這是為了簡化後續的版本比對邏輯

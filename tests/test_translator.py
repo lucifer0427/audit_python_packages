@@ -58,3 +58,13 @@ async def test_translate_summaries_llm_failure():
     res = await service.translate_summaries(items)
     # Should fallback to rule-based
     assert "框架" in res["unknown-pkg"]
+
+
+@pytest.mark.asyncio
+async def test_translate_summaries_case_insensitive_llm_keys():
+    mock_llm = MagicMock()
+    mock_llm.translate_summaries = AsyncMock(return_value={"UNKNOWN-PKG": "大小寫相容翻譯"})
+    service = TranslatorService(llm_client=mock_llm)
+
+    res = await service.translate_summaries([{"name": "unknown-pkg", "summary": "Unknown framework"}])
+    assert res["unknown-pkg"] == "大小寫相容翻譯"

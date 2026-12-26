@@ -355,10 +355,11 @@ async function viewReport(url) {
         if (!response.ok) throw new Error('無法載入報告');
         
         const markdown = await response.text();
-        // 將 Markdown 轉為 HTML
-        modalBody.innerHTML = marked.parse(markdown);
+        // 將 Markdown 轉為 HTML 並透過 DOMPurify 淨化防止 XSS
+        const rendered = marked.parse(markdown);
+        modalBody.innerHTML = typeof DOMPurify !== 'undefined' ? DOMPurify.sanitize(rendered) : escapeHtml(rendered);
     } catch (err) {
-        modalBody.innerHTML = `<p style="color:var(--accent-red)">載入失敗: ${err.message}</p>`;
+        modalBody.innerHTML = `<p style="color:var(--accent-red)">載入失敗: ${escapeHtml(err.message)}</p>`;
     }
 }
 window.viewReport = viewReport;

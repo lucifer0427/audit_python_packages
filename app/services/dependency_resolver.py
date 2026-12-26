@@ -211,32 +211,34 @@ def get_offline_download_urls(
 
         report_file = Path(tmpdir) / "report.json"
 
-        cmd = [
-            sys.executable,
-            "-m",
-            "pip",
-            "install",
-            "--dry-run",
-            "--report",
-            str(report_file),
-            "--only-binary",
-            ":all:",
-            "-r",
-            str(req_file),
-        ]
+        def _build_cmd(only_binary: bool) -> list[str]:
+            cmd = [
+                sys.executable,
+                "-m",
+                "pip",
+                "install",
+                "--dry-run",
+                "--report",
+                str(report_file),
+            ]
+            if only_binary:
+                cmd.extend(["--only-binary", ":all:"])
+            cmd.extend(["-r", str(req_file)])
 
-        if platform:
-            cmd.extend(["--platform", platform])
-        if python_version:
-            if python_version.endswith("t"):
-                ver_num = python_version[:-1]
-                parts = ver_num.split(".")
-                cmd.extend(["--python-version", ver_num])
-                if len(parts) >= 2:
-                    cmd.extend(["--implementation", "cp", "--abi", f"cp{parts[0]}{parts[1]}t"])
-            else:
-                cmd.extend(["--python-version", python_version])
+            if platform:
+                cmd.extend(["--platform", platform])
+            if python_version:
+                if python_version.endswith("t"):
+                    ver_num = python_version[:-1]
+                    parts = ver_num.split(".")
+                    cmd.extend(["--python-version", ver_num])
+                    if len(parts) >= 2:
+                        cmd.extend(["--implementation", "cp", "--abi", f"cp{parts[0]}{parts[1]}t"])
+                else:
+                    cmd.extend(["--python-version", python_version])
+            return cmd
 
+        cmd = _build_cmd(only_binary=True)
         try:
             logger.info("執行 pip report 以獲取下載連結 (platform=%s, py=%s)...", platform, python_version)
             subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=120)
@@ -244,8 +246,13 @@ def get_offline_download_urls(
             logger.error("pip report 執行超時 (120s)")
             return {}
         except subprocess.CalledProcessError as e:
-            logger.error("pip report 執行失敗: %s", e.stderr)
-            return {}
+            logger.warning("pip report (--only-binary :all:) 失敗，改以允許 sdist 重試: %s", (e.stderr or "")[:300])
+            fallback_cmd = _build_cmd(only_binary=False)
+            try:
+                subprocess.run(fallback_cmd, capture_output=True, text=True, check=True, timeout=120)
+            except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as fallback_err:
+                logger.error("pip report fallback 仍失敗: %s", fallback_err)
+                return {}
 
         if not report_file.exists():
             logger.error("pip 未生成 report.json")
