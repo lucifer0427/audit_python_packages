@@ -108,24 +108,96 @@ function collectSelectedVersions() {
     return selected;
 }
 
-// ===== 提交稽核 =====
+const progressFill = document.getElementById('progressFill');
+
+function setProgress(percent, message) {
+    if (progressFill) {
+        progressFill.classList.remove('indeterminate');
+        progressFill.style.width = `${Math.max(0, Math.min(100, percent))}%`;
+    }
+    statusText.textContent = message;
+}
+
+function resetProgress() {
+    if (progressFill) {
+        progressFill.classList.add('indeterminate');
+        progressFill.style.width = '30%';
+    }
+    statusText.textContent = '正在上傳檔案...';
+}
+
+function waitForJobPolling(statusUrl) {
+    return new Promise((resolve, reject) => {
+        const poll = async () => {
+            try {
+                const resp = await fetch(statusUrl);
+                if (!resp.ok) {
+                    reject(new Error(`查詢任務狀態失敗 (HTTP ${resp.status})`));
+                    return;
+                }
+                const job = await resp.json();
+                setProgress(job.progress || 0, job.step || '處理中...');
+                if (job.status === 'completed') {
+                    resolve(job.result);
+                } else if (job.status === 'failed') {
+                    reject(new Error(job.error || '稽核失敗'));
+                } else {
+                    setTimeout(poll, 1500);
+                }
+            } catch (err) {
+                reject(err);
+            }
+        };
+        setTimeout(poll, 800);
+    });
+}
+
+function waitForJob(eventsUrl, statusUrl) {
+    if (typeof EventSource === 'undefined') {
+        return waitForJobPolling(statusUrl);
+    }
+    return new Promise((resolve, reject) => {
+        let settled = false;
+        const source = new EventSource(eventsUrl);
+
+        source.onmessage = (event) => {
+            try {
+                const job = JSON.parse(event.data);
+                setProgress(job.progress || 0, job.step || '處理中...');
+                if (job.status === 'completed') {
+                    settled = true;
+                    source.close();
+                    resolve(job.result);
+                } else if (job.status === 'failed') {
+                    settled = true;
+                    source.close();
+                    reject(new Error(job.error || '稽核失敗'));
+                }
+            } catch {
+                // 忽略格式異常的單筆訊息
+            }
+        };
+
+        source.onerror = () => {
+            if (settled) return;
+            settled = true;
+            source.close();
+            // SSE 中斷時自動降級為狀態輪詢
+            waitForJobPolling(statusUrl).then(resolve).catch(reject);
+        };
+    });
+}
+
+// ===== 提交稽核 (非同步任務 + SSE 即時進度) =====
 submitBtn.addEventListener('click', async () => {
     if (!selectedFile) return;
 
     submitBtn.disabled = true;
     submitBtn.classList.add('loading');
     submitBtn.querySelector('.btn-text').textContent = '稽核進行中...';
+    resetProgress();
     statusBar.classList.add('show');
     resultCard.classList.remove('show');
-
-    const steps = [
-        '📤 上傳檔案中...', '🔍 解析套件清單...', '🌐 查詢 PyPI 資訊...',
-        '🛡️ 掃描漏洞資料庫...', '📝 翻譯功能摘要...', '📊 生成稽核報告...',
-    ];
-    let stepIndex = 0;
-    const stepInterval = setInterval(() => {
-        if (stepIndex < steps.length) { statusText.textContent = steps[stepIndex]; stepIndex++; }
-    }, 2000);
 
     try {
         const formData = new FormData();
@@ -137,17 +209,16 @@ submitBtn.addEventListener('click', async () => {
             formData.append('python_version', versions[0] || '');
         }
         formData.append('platform', document.getElementById('platformInfo').value);
-        const response = await fetch('/api/audit', { method: 'POST', body: formData });
-        clearInterval(stepInterval);
+        const response = await fetch('/api/audit/jobs', { method: 'POST', body: formData });
         if (!response.ok) {
-            const err = await response.json();
+            const err = await response.json().catch(() => ({}));
             throw new Error(err.detail || `HTTP ${response.status}`);
         }
-        const data = await response.json();
+        const jobInfo = await response.json();
+        const data = await waitForJob(jobInfo.events_url, jobInfo.status_url);
         showResult(data);
         loadHistory();
     } catch (err) {
-        clearInterval(stepInterval);
         showError(err.message);
     } finally {
         submitBtn.disabled = false;

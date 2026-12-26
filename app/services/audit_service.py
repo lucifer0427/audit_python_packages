@@ -4,7 +4,9 @@
 """
 
 import asyncio
+import inspect
 import logging
+from collections.abc import Awaitable, Callable
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlparse
@@ -31,6 +33,16 @@ from app.services.translator import TranslatorService
 from app.utils.sanitizer import sanitize_for_table
 
 logger = logging.getLogger(__name__)
+
+ProgressCallback = Callable[[int, str], Awaitable[None] | None]
+
+
+async def _emit_progress(progress_cb: ProgressCallback | None, percent: int, message: str) -> None:
+    if progress_cb is None:
+        return
+    maybe_coro = progress_cb(percent, message)
+    if inspect.isawaitable(maybe_coro):
+        await maybe_coro
 
 
 def _infer_compat_status(download_filename: str, download_url: str) -> str:
@@ -66,10 +78,12 @@ class AuditService:
         python_version: str = "",
         platform: str = "",
         force_refresh: bool = False,
+        progress_cb: ProgressCallback | None = None,
     ) -> dict:
         """
         執行完整的單版本稽核流程工作流
         """
+        await _emit_progress(progress_cb, 5, "🔍 正在解析 requirements.txt...")
 
         # 1. 解析 requirements.txt
         try:
@@ -82,22 +96,26 @@ class AuditService:
             raise ValueError("未解析到任何套件")
 
         # 2. 補足相依套件
+        await _emit_progress(progress_cb, 20, "⚡ 正在補足遞迴相依套件與離線下載連結...")
         resolved_reqs_content, packages, added_packages, offline_urls = await self._resolve_dependencies(
             file_content, python_version, platform, original_packages
         )
 
         # 3. 查詢 PyPI 取得套件資訊 (非同步併發，受 Semaphore 限制)
+        await _emit_progress(progress_cb, 40, f"🌐 正在查詢 {len(packages)} 個套件的 PyPI 資訊...")
         pypi_data = await self._fetch_pypi_metadata(packages, python_version, force_refresh=force_refresh)
 
         # 4. 解析版本
         resolved_packages = self._resolve_versions(packages, pypi_data)
 
         # 5. 查詢 OSV 漏洞 (batch) + pip-audit + 合併
+        await _emit_progress(progress_cb, 60, "🛡️ 正在執行 OSV 與 pip-audit 雙重漏洞掃描...")
         merged_vulns = await self._scan_vulnerabilities(
             resolved_packages, resolved_reqs_content, file_content, force_refresh=force_refresh
         )
 
         # 6. 翻譯功能摘要 (非同步)
+        await _emit_progress(progress_cb, 78, "📝 正在翻譯套件功能摘要...")
         translations = await self._translate_summaries(packages, pypi_data)
 
         # 7. 組裝稽核結果
@@ -106,6 +124,7 @@ class AuditService:
         )
 
         # 8. 生成報告
+        await _emit_progress(progress_cb, 90, "📊 正在產生 Markdown / HTML / PDF 報告...")
         return await self._generate_reports(
             audit_results, filename, python_version, platform, added_packages, resolved_reqs_content
         )
@@ -117,6 +136,7 @@ class AuditService:
         python_versions: list[str],
         platform: str = "",
         force_refresh: bool = False,
+        progress_cb: ProgressCallback | None = None,
     ) -> dict:
         """
         執行多 Python 版本矩陣稽核流程：
@@ -130,6 +150,8 @@ class AuditService:
         if not python_versions:
             raise ValueError("至少需要指定一個 Python 版本")
 
+        await _emit_progress(progress_cb, 5, "🔍 正在解析 requirements.txt...")
+
         try:
             original_packages = parser.parse_requirements(file_content)
         except Exception as e:
@@ -140,6 +162,7 @@ class AuditService:
             raise ValueError("未解析到任何套件")
 
         # 階段 A: 分版本併發解析
+        await _emit_progress(progress_cb, 20, f"⚡ 正在併發解析 {len(python_versions)} 個 Python 版本依賴樹...")
         resolve_sem = asyncio.Semaphore(settings.MATRIX_RESOLVE_CONCURRENCY)
 
         async def _resolve_one_version(py_ver: str) -> tuple[str, ResolutionResult, dict[str, str]]:
@@ -177,6 +200,7 @@ class AuditService:
         union_packages = sorted(union_pkgs_map.values(), key=lambda p: (p.name.lower(), p.version or ""))
 
         # 針對聯集套件僅查一次 PyPI、OSV batch 與翻譯
+        await _emit_progress(progress_cb, 45, f"🌐 正在查詢 {len(union_packages)} 組聯集套件的 PyPI 元數據...")
         pypi_sem = asyncio.Semaphore(settings.PYPI_MAX_CONCURRENCY)
 
         async def _fetch_union_pypi(pkg: PackageInfo):
@@ -194,6 +218,7 @@ class AuditService:
                 pypi_by_pair[key] = pypi_results[idx]
 
         # OSV batch 依套件名稱+版本聯集查詢（避免不同版本的同套件被覆蓋）
+        await _emit_progress(progress_cb, 65, "🛡️ 正在執行 OSV batch 與 pip-audit 漏洞掃描...")
         osv_by_pair: dict[tuple[str, str], list] = {}
         # 分輪避免 dict key 衝突：同套件不同版本分組批次呼叫
         osv_batches: list[dict[str, str]] = []
@@ -234,6 +259,7 @@ class AuditService:
             pip_audit_cache[text] = await anyio.to_thread.run_sync(pip_audit_runner.run_pip_audit, text)
 
         # 翻譯摘要去重（依套件名稱）
+        await _emit_progress(progress_cb, 82, "📝 正在翻譯套件功能摘要...")
         unique_translate_map: dict[str, str] = {}
         for pkg in union_packages:
             info = pypi_by_pair.get((pkg.name.lower(), pkg.version or "unknown"), {})
@@ -372,6 +398,7 @@ class AuditService:
         )
 
         # 階段 D: 產出報告與各版本鎖定檔
+        await _emit_progress(progress_cb, 92, "📊 正在產生跨版本矩陣報告與各版本鎖定檔...")
         md_path, html_path, pdf_path, resolved_path = await anyio.to_thread.run_sync(
             report_generator.generate_report,
             report,

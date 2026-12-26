@@ -53,7 +53,11 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         return request.client.host if request.client else "unknown"
 
     async def dispatch(self, request: Request, call_next):
-        if request.method == "POST" and request.url.path == "/api/audit" and self.limiter.max_requests > 0:
+        if (
+            request.method == "POST"
+            and request.url.path in ("/api/audit", "/api/audit/jobs")
+            and self.limiter.max_requests > 0
+        ):
             client_ip = self._get_client_ip(request)
             allowed = await self.limiter.is_allowed(client_ip)
             if not allowed:
