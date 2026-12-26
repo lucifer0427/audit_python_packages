@@ -10,6 +10,7 @@ import platform as std_platform
 import secrets
 from datetime import datetime
 
+import anyio
 from fastapi import APIRouter, Form, Header, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 
@@ -242,63 +243,70 @@ async def stream_audit_job_events(request: Request, job_id: str):
     )
 
 
+def _collect_reports_sync(reports_dir) -> list[dict]:
+    if not reports_dir.exists():
+        return []
+    files = sorted([f for f in reports_dir.glob("*.md") if not f.name.startswith("resolved_")], reverse=True)
+    return [
+        {
+            "filename": f.name,
+            "size": f.stat().st_size,
+            "created": datetime.fromtimestamp(f.stat().st_mtime).isoformat(timespec="seconds"),
+            "download_url": f"/api/reports/{f.name}",
+            "html_download_url": f"/api/reports/{f.with_suffix('.html').name}"
+            if f.with_suffix(".html").exists()
+            else None,
+            "pdf_download_url": f"/api/reports/{f.with_suffix('.pdf').name}"
+            if f.with_suffix(".pdf").exists()
+            else None,
+            "resolved_url": f"/api/reports/resolved_{f.name.replace('.md', '.txt')}"
+            if (reports_dir / f"resolved_{f.name.replace('.md', '.txt')}").exists()
+            else None,
+        }
+        for f in files
+    ]
+
+
+def _clear_reports_sync(reports_dir) -> int | None:
+    if not reports_dir.exists():
+        return None
+    count = 0
+    for f in reports_dir.glob("*"):
+        if f.is_file() and f.suffix in [".md", ".pdf", ".html", ".txt"]:
+            f.unlink()
+            count += 1
+    return count
+
+
 @router.get("/reports")
 async def list_reports():
     """
     列出所有已生成的稽核報告
     掃描 reports 目錄下的所有 .md 檔案，並按時間倒序排列。
     """
-    reports_dir = settings.REPORTS_DIR
-    if not reports_dir.exists():
-        return {"reports": []}
-
-    # 取得所有 markdown 報告並進行排序 (排除 resolved_ 前綴的相依性檔案)
-    files = sorted([f for f in reports_dir.glob("*.md") if not f.name.startswith("resolved_")], reverse=True)
-    return {
-        "reports": [
-            {
-                "filename": f.name,
-                "size": f.stat().st_size,
-                "created": datetime.fromtimestamp(f.stat().st_mtime).isoformat(timespec="seconds"),
-                "download_url": f"/api/reports/{f.name}",
-                "html_download_url": f"/api/reports/{f.with_suffix('.html').name}"
-                if f.with_suffix(".html").exists()
-                else None,
-                # 檢查對應的 PDF 檔案是否存在，若存在則提供下載連結
-                "pdf_download_url": f"/api/reports/{f.with_suffix('.pdf').name}"
-                if f.with_suffix(".pdf").exists()
-                else None,
-                # 檢查對應的解析後 requirements.txt 是否存在
-                "resolved_url": f"/api/reports/resolved_{f.name.replace('.md', '.txt')}"
-                if (reports_dir / f"resolved_{f.name.replace('.md', '.txt')}").exists()
-                else None,
-            }
-            for f in files
-        ]
-    }
+    reports = await anyio.to_thread.run_sync(_collect_reports_sync, settings.REPORTS_DIR)
+    return {"reports": reports}
 
 
 @router.get("/reports/{filename}")
 async def download_report(filename: str):
     """
-    下載指定稽核報告 (Markdown 或 PDF)
+    下載指定稽核報告 (Markdown, HTML, PDF 或解析後 requirements.txt)
     """
-    # --- 安全性檢查：先防止路徑穿越攻擊 (Path Traversal) ---
-    # 確保請求的檔案路徑確實位於 REPORTS_DIR 之下，防止使用 ../ 存取系統敏感檔案
     filepath = (settings.REPORTS_DIR / filename).resolve()
     if not filepath.is_relative_to(settings.REPORTS_DIR.resolve()):
         raise HTTPException(status_code=403, detail="禁止存取")
 
-    # 檢查檔案是否存在且確實為檔案
     if not filepath.exists() or not filepath.is_file():
         raise HTTPException(status_code=404, detail="報告不存在")
 
-    # 根據副檔名設定適當的 MIME 類型
     media_type = (
         "application/pdf"
         if filename.endswith(".pdf")
         else "text/html"
         if filename.endswith(".html")
+        else "text/plain"
+        if filename.endswith(".txt")
         else "text/markdown"
     )
 
@@ -322,15 +330,7 @@ async def clear_reports(x_api_key: str | None = Header(default=None, alias="X-AP
     else:
         logger.warning("ADMIN_API_KEY 未設定，DELETE /api/reports 目前處於未受保護狀態")
 
-    reports_dir = settings.REPORTS_DIR
-    if not reports_dir.exists():
+    count = await anyio.to_thread.run_sync(_clear_reports_sync, settings.REPORTS_DIR)
+    if count is None:
         return {"message": "無報告可清空"}
-
-    count = 0
-    # 遍歷並刪除符合條件的報告檔案
-    for f in reports_dir.glob("*"):
-        if f.is_file() and f.suffix in [".md", ".pdf", ".html", ".txt"]:
-            f.unlink()
-            count += 1
-
     return {"message": f"已清空 {count} 個檔案"}

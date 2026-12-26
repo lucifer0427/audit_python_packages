@@ -5,13 +5,13 @@ from app.utils.sanitizer import clean_license, sanitize_for_table, truncate
 
 class TestSanitizeForTable:
     def test_newlines(self):
-        assert sanitize_for_table("line1\nline2") == "line1<br>line2"
+        assert sanitize_for_table("line1\nline2") == "line1 line2"
 
     def test_pipes(self):
         assert sanitize_for_table("col1|col2") == "col1/col2"
 
     def test_combined(self):
-        assert sanitize_for_table("a|b\nc") == "a/b<br>c"
+        assert sanitize_for_table("a|b\nc") == "a/b c"
 
     def test_none(self):
         assert sanitize_for_table(None) == ""

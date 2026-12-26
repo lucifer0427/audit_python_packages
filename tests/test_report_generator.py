@@ -111,3 +111,34 @@ def test_generate_matrix_report(tmp_path):
     assert report.version_matrix[0].resolved_filename is not None
     assert (tmp_path / report.version_matrix[0].resolved_filename).exists()
     assert html.exists()
+
+
+def test_report_single_escaping(tmp_path):
+    with patch("app.services.report_generator.settings") as mock_settings:
+        mock_settings.REPORTS_DIR = tmp_path
+        with patch("app.services.report_generator.HTML"):
+            report = AuditReport(
+                report_date="2026-12-26 12:00:00",
+                source_file='req & "test".txt',
+                total_packages=1,
+                vuln_count=0,
+                python_version="3.12",
+                platform="win_amd64",
+                packages=[
+                    AuditResult(
+                        index=1,
+                        name="pkg",
+                        version="1.0.0",
+                        summary_zh="Line1\nLine2 & <tag>",
+                        license_type="MIT & BSD",
+                    )
+                ],
+            )
+            md, _, _, _ = generate_report(report)
+
+    md_text = md.read_text("utf-8")
+    assert "&amp;amp;" not in md_text
+    assert "&amp;lt;" not in md_text
+    assert "&amp;quot;" not in md_text
+    assert "Line1 Line2 &amp; &lt;tag&gt;" in md_text
+    assert "MIT &amp; BSD" in md_text

@@ -177,3 +177,40 @@ def test_get_offline_download_urls_freethreaded_abi():
     assert cmd[cmd.index("--implementation") + 1] == "cp"
     assert "--abi" in cmd
     assert cmd[cmd.index("--abi") + 1] == "cp313t"
+
+
+def test_get_offline_download_urls_fallback_without_only_binary():
+    clear_cache()
+    calls = []
+
+    def mock_run(cmd, **kwargs):
+        calls.append(cmd)
+        if "--only-binary" in cmd:
+            raise subprocess.CalledProcessError(1, cmd, stderr="No matching wheel for sdist-only")
+        report_file = cmd[cmd.index("--report") + 1]
+        with open(report_file, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "install": [
+                        {
+                            "metadata": {"name": "requests"},
+                            "download_info": {"url": "https://files.example.com/requests-2.31.0-py3-none-any.whl"},
+                        },
+                        {
+                            "metadata": {"name": "sdist-only"},
+                            "download_info": {"url": "https://files.example.com/sdist_only-1.0.0.tar.gz"},
+                        },
+                    ]
+                },
+                f,
+            )
+        return MagicMock(returncode=0)
+
+    with patch("subprocess.run", side_effect=mock_run):
+        urls = get_offline_download_urls(b"requests\nsdist-only\n", python_version="3.14", platform="win_amd64")
+
+    assert len(calls) == 2
+    assert "--only-binary" in calls[0]
+    assert "--only-binary" not in calls[1]
+    assert urls["requests"].endswith(".whl")
+    assert urls["sdist-only"].endswith(".tar.gz")

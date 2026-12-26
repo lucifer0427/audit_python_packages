@@ -101,3 +101,13 @@ class TestParseRequirements:
         # Invalid name without version (Line 102-103)
         result = parse_requirements("!!!invalid\n")
         assert len(result) == 0
+
+    def test_tab_inline_comment(self):
+        result = parse_requirements("requests==2.31.0\t# tab comment\n")
+        assert len(result) == 1
+        assert result[0].name == "requests"
+        assert result[0].version == "2.31.0"
+
+    def test_invalid_utf8_bytes_replaced(self):
+        result = parse_requirements(b"requests==2.31.0 # \xff\xfe bad\nflask==3.0.0\n")
+        assert [p.name for p in result] == ["requests", "flask"]

@@ -135,19 +135,7 @@ def test_clear_reports(tmp_path):
         assert (tmp_path / "keep.csv").exists()
 
 
-def test_upload_no_filename(tmp_path):
-    f = tmp_path / "test.txt"
-    f.write_bytes(b"content")
-
-    # Use a mock for UploadFile to specifically set filename to empty
-    with patch("fastapi.UploadFile") as _:
-        mock_file = MagicMock()
-        mock_file.filename = ""
-        mock_file.read = AsyncMock(return_value=b"content")
-
-    pytest.skip("需要 TestClient 整合測試")
-
-    # Alternative: just test it via a direct call to the route function
+def test_upload_no_filename():
     from fastapi import Request, UploadFile
 
     from app.routers.audit import run_audit
@@ -159,8 +147,6 @@ def test_upload_no_filename(tmp_path):
     mock_file.filename = ""
 
     with pytest.raises(HTTPException) as excinfo:
-        import asyncio
-
         asyncio.run(run_audit(mock_request, mock_file, "3.12"))
 
     assert excinfo.value.status_code == 400
@@ -247,7 +233,12 @@ def test_download_report_mime_types(tmp_path):
     with patch("app.routers.audit.settings") as mock_settings:
         mock_settings.REPORTS_DIR = tmp_path
 
-        files = {"test.md": "text/markdown", "test.html": "text/html", "test.pdf": "application/pdf"}
+        files = {
+            "test.md": "text/markdown",
+            "test.html": "text/html",
+            "test.pdf": "application/pdf",
+            "test.txt": "text/plain",
+        }
 
         for name, expected_mime in files.items():
             f = tmp_path / name
